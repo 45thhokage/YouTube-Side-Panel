@@ -158,17 +158,20 @@
           position: fixed !important;
           left: ${sidebarLeftPx} !important;
           top: ${sidebarTopPx} !important;
-          width: ${sidebarWidthPx} !important;
+          width: ${sidebarWidthPaddedPx} !important;
           height: ${sidebarHeightValue} !important;
           overflow-y: auto !important;
           z-index: 50 !important;
-          background: var(--yt-spec-general-background-a, #0f0f0f) !important;
+          background: var(--ytsp-bg) !important;
           padding: 0 ${constants.SIDEBAR_PADDING}px !important;
           box-sizing: border-box !important;
         }
         #secondary-inner.ytd-watch-flexy {
           display: none !important;
         }
+        /* YouTube pulls this row 12px past the edge, which the panel would crop. */
+        #below.ytd-watch-flexy #bottom-row.ytd-watch-metadata,
+        #below.ytd-watch-flexy #description.ytd-watch-metadata { margin-right: 0 !important; }
       `;
       if (tab === "description") {
         css += `
@@ -189,10 +192,11 @@
           height: ${sidebarHeightValue} !important;
           overflow-y: auto !important;
           z-index: 50 !important;
-          background: var(--yt-spec-general-background-a, #0f0f0f) !important;
+          background: var(--ytsp-bg) !important;
           padding: 0 ${constants.SIDEBAR_PADDING}px !important;
           margin-left: 0 !important;
           max-width: none !important;
+          box-sizing: border-box !important;
         }
       `;
 
@@ -213,8 +217,9 @@
             height: ${sidebarHeightValue} !important;
             overflow: hidden !important;
             z-index: 60 !important;
-            background: var(--yt-spec-general-background-a, #0f0f0f) !important;
+            background: var(--ytsp-bg) !important;
             padding: 0 ${constants.SIDEBAR_PADDING}px !important;
+            box-sizing: border-box !important;
           }
           #panels.ytd-watch-flexy ytd-engagement-panel-section-list-renderer[data-ytsp-visible],
           ytd-engagement-panel-section-list-renderer#panels ytd-engagement-panel-section-list-renderer[data-ytsp-visible] {
@@ -312,7 +317,23 @@
   }
 
   /**
-   * @param {{ animate?: boolean }} [options]
+   * What the last applyLayout wrote.  applyLayout runs on every DOM change
+   * under the watch page, so it has to be free when nothing changed: rewriting
+   * the stylesheet restyles the whole document, and the synthetic resize makes
+   * YouTube re-measure its player (which mutates the DOM and calls us again).
+   */
+  var lastCss = null;
+  var lastPlayerGeometry = null;
+  var tabScrollQueued = false;
+
+  function setStyle(element, property, value) {
+    if (element.style[property] !== value) element.style[property] = value;
+  }
+
+  /**
+   * @param {{ animate?: boolean, kick?: boolean }} [options]
+   *   kick — notify the player of its size even if the geometry is unchanged
+   *   (a new video has to be measured against the same box).
    */
   YTSP.applyLayout = function (options) {
     if (YTSP.layoutBusy) return;
@@ -330,32 +351,47 @@
 
       document.body.setAttribute("ytsp-active", "");
 
-      if (dom.tabBar) dom.tabBar.style.display = "";
-      if (dom.resizeBar) dom.resizeBar.style.display = "";
+      if (dom.tabBar) setStyle(dom.tabBar, "display", "");
+      if (dom.resizeBar) setStyle(dom.resizeBar, "display", "");
 
-      dom.style.textContent = buildCSS();
+      var css = buildCSS();
+      if (css !== lastCss) {
+        lastCss = css;
+        dom.style.textContent = css;
+      }
 
-      window.dispatchEvent(new Event("resize"));
+      // The player only re-measures itself on a resize event, so tell it —
+      // but only when its box actually changed.
+      var playerGeometry = state.playerWidth + "|" +
+        document.documentElement.clientWidth + "|" + window.innerHeight;
+      if (options.kick || playerGeometry !== lastPlayerGeometry) {
+        lastPlayerGeometry = playerGeometry;
+        window.dispatchEvent(new Event("resize"));
+      }
 
       var playerElement = document.querySelector("#player.ytd-watch-flexy");
       if (playerElement) {
         var viewportHeight = window.innerHeight;
         var playerHeight = playerElement.offsetHeight;
         var availableHeight = viewportHeight - constants.HEADER_HEIGHT;
-        playerElement.style.top = constants.HEADER_HEIGHT +
-          Math.max(0, (availableHeight - playerHeight) / 2) + "px";
+        setStyle(playerElement, "top", constants.HEADER_HEIGHT +
+          Math.max(0, (availableHeight - playerHeight) / 2) + "px");
       }
 
       var gap = constants.DIVIDER_WIDTH;
       var dimensions = computeDimensions();
-      if (dom.resizeBar) dom.resizeBar.style.left = state.playerWidth + gap + "px";
+      if (dom.resizeBar) setStyle(dom.resizeBar, "left", state.playerWidth + gap + "px");
       if (dom.tabBar) {
-        dom.tabBar.style.left = dimensions.sidebarLeft + "px";
-        dom.tabBar.style.width = dimensions.sidebarWidth + constants.SIDEBAR_PADDING + "px";
+        setStyle(dom.tabBar, "left", dimensions.sidebarLeft + "px");
+        setStyle(dom.tabBar, "width", dimensions.sidebarWidth + constants.SIDEBAR_PADDING + "px");
       }
 
-      if (typeof YTSP.updateTabBarScroll === "function") {
-        requestAnimationFrame(YTSP.updateTabBarScroll);
+      if (typeof YTSP.updateTabBarScroll === "function" && !tabScrollQueued) {
+        tabScrollQueued = true;
+        requestAnimationFrame(function () {
+          tabScrollQueued = false;
+          YTSP.updateTabBarScroll();
+        });
       }
 
       YTSP.applyTabVisibility();
@@ -368,6 +404,8 @@
     document.body.removeAttribute("ytsp-active");
     document.body.classList.remove("ytsp-animate-layout");
     if (dom.style) dom.style.textContent = "";
+    lastCss = null;
+    lastPlayerGeometry = null;
 
     // Clear inline top set by applyLayout so the native player layout is not offset.
     var playerElement = document.querySelector("#player.ytd-watch-flexy");

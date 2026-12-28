@@ -20,9 +20,16 @@
     STORAGE_KEY: "ytSidePanelPlayerWidthPercent",
     TABS: ["description", "comments", "ycs", "chapters", "transcript", "ask", "related", "playlist", "chat"],
     BELOW_TABS: new Set(["description", "comments"]),
+    /** Tabs hidden by default (user can enable them in popup/options) */
+    DEFAULT_HIDDEN_TABS: new Set(),
+    /**
+     * What a tab's chip reads.  Tab ids stay lowercase (they are keys); only the
+     * name the user sees is spelled out.
+     */
+    TAB_LABELS: {},
     MIN_PLAYER_WIDTH: 320,
     MAX_PLAYER_WIDTH_FRAC: 1,
-    DEFAULT_PLAYER_WIDTH_FRAC: 0.55,
+    DEFAULT_PLAYER_WIDTH_FRAC: 0.75,
     DEFAULT_MIN_SIDEBAR_WIDTH: 280,
     /** Shift+drag snap points (player width as fraction of viewport) */
     SNAP_WIDTH_FRACS: [
@@ -45,6 +52,8 @@
     isUIReady: false,
     enabled: true,
     lastVideoId: null,
+    /** Video id whose channel layout has already been resolved. */
+    profileResolvedVideoId: null,
   };
 
   YTSP.dom = {
@@ -64,6 +73,11 @@
   };
 
   YTSP.layoutBusy = false;
+
+  /** The name a tab's chip shows (the id itself when it has no spelling of its own). */
+  YTSP.tabLabel = function (tab) {
+    return YTSP.constants.TAB_LABELS[tab] || tab;
+  };
 
   YTSP.initCSSProperties = function () {
     var root = document.documentElement;

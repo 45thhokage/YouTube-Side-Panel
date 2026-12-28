@@ -59,6 +59,9 @@
       state.isUIReady = true;
 
       YTSP.setupPrefsListener();
+      if (typeof YTSP.setupChannelProfileMessageListener === "function") {
+        YTSP.setupChannelProfileMessageListener();
+      }
       YTSP.setupNavigationListener();
       YTSP.setupPagePresenceObserver();
       YTSP.setupNativeButtonInterceptors();

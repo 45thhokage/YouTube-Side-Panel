@@ -13,6 +13,32 @@
 
   var scrollWired = false;
 
+  /** The name a chip shows (TAB_LABELS owns the spelling). */
+  function chipLabel(tab) {
+    return typeof YTSP.tabLabel === "function" ? YTSP.tabLabel(tab) : tab;
+  }
+
+  function makeChip(tab) {
+    var button = document.createElement("button");
+    button.type = "button";
+    button.textContent = chipLabel(tab);
+    button.dataset.tab = tab;
+    button.addEventListener("click", function () {
+      YTSP.switchTab(tab);
+    });
+    return button;
+  }
+
+  /** Does the strip already hold exactly these chips, in this order? */
+  function chipsMatch(visible) {
+    if (!dom.tabScroll || dom.tabScroll.children.length !== visible.length) return false;
+    for (var i = 0; i < visible.length; i++) {
+      var chip = dom.tabScroll.children[i];
+      if (!chip || chip.dataset.tab !== visible[i]) return false;
+    }
+    return true;
+  }
+
   function ensureShell() {
     if (dom.tabBar) return;
 
@@ -54,32 +80,40 @@
       visible = [YTSP.constants.TABS[0]];
     }
 
-    // Clear chips
-    while (dom.tabScroll.firstChild) {
-      dom.tabScroll.removeChild(dom.tabScroll.firstChild);
-    }
-    dom.tabBtns = {};
+    /*
+     * Reuse the chips that are already there.  A layout pass runs for many
+     * reasons — a channel layout landing, prefs reloading — and
+     * blowing the row away each time replaced the chip under the user's
+     * pointer: the hover state dropped, a click in flight landed on a node that
+     * no longer existed, and because an emptied scroller forgets where it was,
+     * the whole row snapped back to the left.  That is what made a row that
+     * overflows flicker and swallow clicks.  So the
+     * row is only rebuilt when the set or the order really changed, and the
+     * scroll position survives either way.
+     */
+    var reuse = chipsMatch(visible);
+    var scrollLeft = typeof dom.tabScroll.scrollLeft === "number" ? dom.tabScroll.scrollLeft : 0;
 
-    visible.forEach(function (tab) {
-      var button = document.createElement("button");
-      button.type = "button";
-      button.textContent = tab;
-      button.dataset.tab = tab;
-      if (tab === state.activeTab) button.classList.add("active");
-      button.addEventListener("click", function () {
-        YTSP.switchTab(tab);
-      });
-      dom.tabScroll.appendChild(button);
-      dom.tabBtns[tab] = button;
-    });
-
-    if (!dom.tabBtns[state.activeTab] && visible.length) {
-      // Active chip missing until switchTab runs; mark first for paint
-      var first = visible[0];
-      if (dom.tabBtns[first] && state.activeTab === first) {
-        dom.tabBtns[first].classList.add("active");
+    if (!reuse) {
+      while (dom.tabScroll.firstChild) {
+        dom.tabScroll.removeChild(dom.tabScroll.firstChild);
       }
     }
+
+    var buttons = {};
+    visible.forEach(function (tab, index) {
+      var button = reuse ? dom.tabScroll.children[index] : null;
+      if (!button) button = makeChip(tab);
+      // A label can change without the set changing (TAB_LABELS).
+      var label = chipLabel(tab);
+      if (button.textContent !== label) button.textContent = label;
+      button.classList.toggle("active", tab === state.activeTab);
+      if (!reuse) dom.tabScroll.appendChild(button);
+      buttons[tab] = button;
+    });
+    dom.tabBtns = buttons;
+
+    if (!reuse && scrollLeft) dom.tabScroll.scrollLeft = scrollLeft;
 
     if (!scrollWired && typeof YTSP.setupTabBarScroll === "function") {
       YTSP.setupTabBarScroll();

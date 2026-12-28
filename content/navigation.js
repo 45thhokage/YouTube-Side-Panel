@@ -13,41 +13,83 @@
   var dom = YTSP.dom;
 
   function onNav() {
+    if (isWatchPathname(location.pathname) !== state.isOnWatchPage) {
+      checkWatchPage();
+      return;
+    }
     setTimeout(checkWatchPage, constants.NAV_DEBOUNCE_MS);
   }
 
+  /**
+   * Parts of the watch page that churn constantly and never change which
+   * sections the layout has to show or hide: the player's own controls (every
+   * pause, hover and caption line), the nodes this extension adds, and the
+   * rows of the long lists.  A change inside one of them must not trigger a
+   * layout pass — that is what made the page crawl after a few videos.
+   */
+  var NOISY_SUBTREES = [
+    "#movie_player",
+    ".html5-video-player",
+    "#ytsp-app",
+    "#ytsp-tags",
+    "ytd-comments #contents",
+    "ytd-playlist-panel-renderer #items",
+    "ytd-watch-next-secondary-results-renderer #items",
+    "ytd-watch-next-secondary-results-renderer #contents",
+  ].join(", ");
+
+  function mutationsMatter(mutations) {
+    if (!mutations || !mutations.length) return true;
+    for (var i = 0; i < mutations.length; i++) {
+      var target = mutations[i].target;
+      if (!target || typeof target.closest !== "function") return true;
+      if (!target.closest(NOISY_SUBTREES)) return true;
+    }
+    return false;
+  }
+
+  /** The ytd-watch-flexy the DOM observer is attached to (null when none). */
+  var observedFlexy = null;
+
   function startDomObserver() {
+    var watchFlexy = document.querySelector("ytd-watch-flexy");
+    // Already watching this element: leave the observer (and its timer) alone.
+    if (YTSP.observers.dom && watchFlexy && watchFlexy === observedFlexy) return;
+
     stopDomObserver();
 
-    YTSP.observers.dom = new MutationObserver(function () {
+    var observer = new MutationObserver(function (mutations) {
       if (!state.isOnWatchPage || state.isFullscreen) return;
       if (typeof YTSP.isExtensionEnabled === "function" && !YTSP.isExtensionEnabled()) return;
-      clearTimeout(YTSP.observers.dom._timer);
-      YTSP.observers.dom._timer = setTimeout(function () {
+      if (!mutationsMatter(mutations)) return;
+      clearTimeout(observer._timer);
+      observer._timer = setTimeout(function () {
+        if (YTSP.observers.dom !== observer) return;
         if (state.isOnWatchPage && !state.isFullscreen) YTSP.applyLayout();
       }, constants.LAYOUT_DEBOUNCE_MS);
     });
+    YTSP.observers.dom = observer;
 
-    var watchFlexy = document.querySelector("ytd-watch-flexy");
     if (watchFlexy) {
-      YTSP.observers.dom.observe(watchFlexy, { childList: true, subtree: true });
+      observer.observe(watchFlexy, { childList: true, subtree: true });
+      observedFlexy = watchFlexy;
     }
   }
 
   function stopDomObserver() {
     if (YTSP.observers.dom) {
+      clearTimeout(YTSP.observers.dom._timer);
       YTSP.observers.dom.disconnect();
       YTSP.observers.dom = null;
     }
+    observedFlexy = null;
   }
 
   /**
    * Check whether we are on a watch page and apply or remove layout.
    *
-   * On activate: sets state, then waits for the key DOM elements
-   * (ytd-watch-flexy, then #below) to be ready before calling
-   * applyLayout.  The waitForElement chain tolerates SPA transitions
-   * where YouTube hasn't finished rendering the below section yet.
+   * On activate: wait only for the watch container. The description and
+   * channel metadata may arrive later; neither should delay the layout.
    * On deactivate: tears down layout and stops the DOM observer.
    */
   /** Exact watch-page paths only — do not match /watchlist or other /watch… routes. */
@@ -95,28 +137,36 @@
 
     function finishActivate() {
       if (!stillCurrent()) return;
-      YTSP.applyLayout({ animate: !!videoChanged });
+      YTSP.applyLayout({ animate: !!videoChanged, kick: true });
       startDomObserver();
       if (state.activeTab === "description") setTimeout(YTSP.autoExpandDescription, 600);
     }
 
-    if (videoChanged && typeof YTSP.restoreMemoryForCurrentVideo === "function") {
-      // Wait briefly for channel metadata when memory mode is channel
-      var mode = YTSP.prefsState && YTSP.prefsState.memoryMode;
-      var delay = mode === "channel" ? 400 : 0;
+    /** Resolve saved channel settings without blocking the initial layout. */
+    function restoreForVideo() {
+      if (typeof YTSP.resolveChannelProfileForCurrentVideo === "function") {
+        return YTSP.resolveChannelProfileForCurrentVideo();
+      }
+      return Promise.resolve(false);
+    }
+
+    var needRestore = !!videoChanged || state.profileResolvedVideoId !== expectedId;
+
+    // Paint with the loaded preferences while channel metadata is pending.
+    // The DOM observer fills in sections that YouTube mounts afterwards.
+    finishActivate();
+
+    if (needRestore) {
       activateTimer = setTimeout(function () {
         activateTimer = null;
         if (!stillCurrent()) return;
-        YTSP.restoreMemoryForCurrentVideo().then(function () {
+        var settled = function () {
           if (!stillCurrent()) return;
+          state.profileResolvedVideoId = expectedId;
           finishActivate();
-        }).catch(function () {
-          if (!stillCurrent()) return;
-          finishActivate();
-        });
-      }, delay);
-    } else {
-      finishActivate();
+        };
+        restoreForVideo().then(settled).catch(settled);
+      }, 0);
     }
   }
 
@@ -126,15 +176,10 @@
     if (onWatch && !state.isOnWatchPage) {
       state.isOnWatchPage = true;
       state.lastVideoId = null;
+      state.profileResolvedVideoId = null;
       YTSP.waitForElement(function () { return document.querySelector("ytd-watch-flexy"); }, 10000)
         .then(function (watchFlexy) {
           if (!watchFlexy || !state.isOnWatchPage) return;
-          return YTSP.waitForElement(function () {
-            return document.querySelector("#below.ytd-watch-flexy, #below");
-          }, 8000);
-        })
-        .then(function (belowElement) {
-          if (!belowElement || !state.isOnWatchPage) return;
           activateWatchLayout();
         });
     } else if (onWatch && state.isOnWatchPage) {
@@ -143,11 +188,14 @@
     } else if (!onWatch && state.isOnWatchPage) {
       state.isOnWatchPage = false;
       state.lastVideoId = null;
+      state.profileResolvedVideoId = null;
       if (activateTimer !== null) {
         clearTimeout(activateTimer);
         activateTimer = null;
       }
       activateGeneration++;
+      // Drop any channel overlay so the next video starts from global prefs.
+      if (typeof YTSP.clearChannelProfile === "function") YTSP.clearChannelProfile();
       YTSP.removeLayout();
       stopDomObserver();
     }
@@ -192,31 +240,49 @@
    * swap and check the URL pathname to decide whether to apply or remove
    * the sidebar layout.
    */
+  /**
+   * Is there anything for the fallback observer to correct?  It fires for
+   * every DOM change on the page, so re-running the activation each time
+   * rebuilt the whole layout a couple of times a second for as long as the
+   * video played.  Only a navigation the events missed needs a re-check.
+   */
+  function navigationMissed() {
+    if (isWatchPathname(location.pathname) !== state.isOnWatchPage) return true;
+    if (!state.isOnWatchPage || state.isFullscreen) return false;
+    if (typeof YTSP.isExtensionEnabled === "function" && !YTSP.isExtensionEnabled()) return false;
+
+    var videoId = typeof YTSP.getVideoId === "function" ? YTSP.getVideoId() : null;
+    if (videoId && videoId !== state.lastVideoId) return true;
+
+    // YouTube replaced the watch element (or it was not there yet).
+    var watchFlexy = document.querySelector("ytd-watch-flexy");
+    if (watchFlexy && watchFlexy !== observedFlexy) return true;
+
+    // Something stripped the layout marker.
+    var body = document.body;
+    if (watchFlexy && body && typeof body.hasAttribute === "function" &&
+        !body.hasAttribute("ytsp-active")) {
+      return true;
+    }
+    return false;
+  }
+
   YTSP.setupPagePresenceObserver = function () {
     var timer = null;
     var observer = new MutationObserver(function () {
-      clearTimeout(timer);
+      // Enter/leave watch pages immediately, even during a burst of DOM work.
+      // Debouncing entry can otherwise keep postponing the first activation.
+      if (isWatchPathname(location.pathname) !== state.isOnWatchPage) {
+        clearTimeout(timer);
+        timer = null;
+        checkWatchPage();
+        return;
+      }
+      // One pending check is enough; do not re-arm it for every mutation.
+      if (timer !== null) return;
       timer = setTimeout(function () {
         timer = null;
-        var onWatch = isWatchPathname(location.pathname);
-
-        if (onWatch && !state.isOnWatchPage) {
-          state.isOnWatchPage = true;
-          state.lastVideoId = null;
-          YTSP.waitForElement(function () {
-            return document.querySelector("#below.ytd-watch-flexy, #below");
-          }, 8000).then(function (belowElement) {
-            if (!belowElement || !state.isOnWatchPage) return;
-            activateWatchLayout();
-          });
-        } else if (onWatch && state.isOnWatchPage) {
-          activateWatchLayout();
-        } else if (!onWatch && state.isOnWatchPage) {
-          state.isOnWatchPage = false;
-          state.lastVideoId = null;
-          YTSP.removeLayout();
-          stopDomObserver();
-        }
+        if (navigationMissed()) checkWatchPage();
       }, 500);
     });
 
@@ -250,6 +316,17 @@
       if (typeof YTSP.isExtensionEnabled === "function" && !YTSP.isExtensionEnabled()) return;
       YTSP.applyLayout();
     });
+
+    // The player is centred against its own height, which is only final once
+    // the video reports its dimensions.  Player DOM changes no longer trigger
+    // a layout pass, so listen for that directly (media events do not bubble,
+    // hence the capture phase).
+    document.addEventListener("loadedmetadata", function (event) {
+      if (!event || !event.target || event.target.tagName !== "VIDEO") return;
+      if (!state.isOnWatchPage || state.isFullscreen) return;
+      if (typeof YTSP.isExtensionEnabled === "function" && !YTSP.isExtensionEnabled()) return;
+      YTSP.applyLayout({ kick: true });
+    }, true);
   };
 
 })();

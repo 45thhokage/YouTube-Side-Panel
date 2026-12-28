@@ -1,6 +1,11 @@
 /**
  * shared/prefs-lib.js — Pref schema + chrome.storage helpers for popup/options.
  * Keep keys/defaults in sync with content/prefs.js.
+ *
+ * ONE per-channel system: `ytspChannelProfiles` holds a channel's whole layout
+ * (tabs, their order, player width, opening tab) for every channel that has one.
+ * Channels without a layout use the global default in `ytspPrefs`.  The old
+ * silent store (`ytspMemory`) is migrated into it once by background.js.
  */
 (function (global) {
   "use strict";
@@ -10,32 +15,81 @@
     "transcript", "ask", "related", "playlist", "chat",
   ];
 
+  /**
+   * What a tab's row reads in the popup's and Settings' Tabs list.  Ids stay
+   * lowercase (they are keys); only the name the user sees is spelled out.
+   * Keep in sync with TAB_LABELS in content/core.js.
+   */
+  var TAB_LABELS = {};
+
   var STORAGE_MODE_KEY = "ytspStorageMode";
   var PREFS_KEY = "ytspPrefs";
-  var MEMORY_KEY = "ytspMemory";
+  /** Removed from the schema — read once to migrate its entries into layouts. */
+  var LEGACY_MEMORY_KEY = "ytspMemory";
+  /** Channel layouts, keyed by canonical channel id (see content/channel-profiles.js). */
+  var PROFILES_KEY = "ytspChannelProfiles";
+  /** Named layout presets (templates you can apply to any channel). */
+  var PRESETS_KEY = "ytspLayoutPresets";
+  /** Written by background.js after a schema migration has run. */
+  var SCHEMA_VERSION_KEY = "ytspSchemaVersion";
   var MSG_PREFS_CHANGED = "ytsp-prefs-changed";
-  /** Cap video/channel memory maps (keep in sync with content/prefs.js). */
-  var MEMORY_MAX_ENTRIES = 80;
+  /** Cap the channel-layout map (keep in sync with content/channel-profiles.js). */
+  var PROFILES_MAX = 80;
+  var PRESETS_MAX = 50;
 
-  var DEFAULT_WIDTH = 0.55;
+  var DEFAULT_WIDTH = 0.75;
+  /** The default before schema v3 — moved forward once (see runSchemaMigrations). */
+  var OLD_DEFAULT_WIDTH = 0.55;
   var DEFAULT_MIN_SIDEBAR = 280;
+  /** Tabs hidden by default — keep in sync with content/core.js DEFAULT_HIDDEN_TABS */
+  var DEFAULT_HIDDEN_TABS = [];
+
+  /**
+   * Current schema version, stamped by runSchemaMigrations() so the one-time
+   * tidy-up of an old payload happens once.  "Remember each channel
+   * automatically" is a plain default now (OFF) and a stored value is read as it
+   * stands, so no version forces that switch either way.
+   *
+   * v3 made preferences permanent by default and widened the default player.
+   */
+  var SCHEMA_VERSION = 3;
+
+  /** The name a tab's row shows (the id itself when it has no spelling of its own). */
+  function tabLabel(tab) {
+    return TAB_LABELS[tab] || tab;
+  }
 
   function defaultVisibility() {
     var vis = {};
-    ALL_TABS.forEach(function (t) { vis[t] = true; });
+    ALL_TABS.forEach(function (t) { vis[t] = DEFAULT_HIDDEN_TABS.indexOf(t) === -1; });
     return vis;
   }
 
+  /**
+   * Page features (row fixer, playlist duration, playback tweaks) live in
+   * shared/feature-prefs.js; merged in here so every save keeps them.
+   * Optional so the test sandboxes that load this file alone still work.
+   */
+  function features() { return global.YTSPFeatures || null; }
+  function withFeatures(prefs, src) {
+    var F = features();
+    return F ? Object.assign(prefs, F.normalize(src)) : prefs;
+  }
+
   function defaultPrefs() {
-    return {
+    return withFeatures({
       enabled: true,
       playerWidthPercent: DEFAULT_WIDTH,
       tabOrder: ALL_TABS.slice(),
       tabVisibility: defaultVisibility(),
-      memoryMode: "off", // "off" | "video" | "channel"
+      /**
+       * Off by default: edits apply to the session until the user saves the
+       * layout or applies a preset. The popup/Settings switch opts into capture.
+       */
+      rememberPerChannel: false,
       minSidebarWidth: DEFAULT_MIN_SIDEBAR,
       smoothResize: true,
-    };
+    }, null);
   }
 
   function normalizePrefs(raw) {
@@ -61,6 +115,7 @@
     var srcVis = src.tabVisibility && typeof src.tabVisibility === "object" ? src.tabVisibility : {};
     order.forEach(function (tab) {
       if (typeof srcVis[tab] === "boolean") visibility[tab] = srcVis[tab];
+      else if (DEFAULT_HIDDEN_TABS.indexOf(tab) !== -1) visibility[tab] = false;
     });
     if (!order.some(function (tab) { return visibility[tab]; })) {
       visibility[order[0]] = true;
@@ -71,23 +126,23 @@
       : defaults.playerWidthPercent;
     width = Math.max(0.15, Math.min(1, width));
 
-    var memoryMode = src.memoryMode;
-    if (memoryMode !== "video" && memoryMode !== "channel") memoryMode = "off";
+    // Capture is opt-in; preserve an explicit saved choice.
+    var rememberPerChannel = src.rememberPerChannel === true;
 
     var minSidebar = typeof src.minSidebarWidth === "number" && isFinite(src.minSidebarWidth)
       ? Math.round(src.minSidebarWidth)
       : defaults.minSidebarWidth;
     minSidebar = Math.max(200, Math.min(480, minSidebar));
 
-    return {
+    return withFeatures({
       enabled: src.enabled !== false,
       playerWidthPercent: width,
       tabOrder: order,
       tabVisibility: visibility,
-      memoryMode: memoryMode,
+      rememberPerChannel: rememberPerChannel,
       minSidebarWidth: minSidebar,
       smoothResize: src.smoothResize !== false,
-    };
+    }, src);
   }
 
   function resetLayoutFields(prefs) {
@@ -124,9 +179,44 @@
   }
 
   function loadState() {
-    return storageGet([STORAGE_MODE_KEY, PREFS_KEY]).then(function (local) {
-      var mode = local[STORAGE_MODE_KEY] === "permanent" ? "permanent" : "session";
+    return storageGet([STORAGE_MODE_KEY, PREFS_KEY, SCHEMA_VERSION_KEY]).then(function (local) {
+      var mode = local[STORAGE_MODE_KEY] === "session" ? "session" : "permanent";
       return { mode: mode, prefs: normalizePrefs(local[PREFS_KEY]) };
+    });
+  }
+
+  /**
+   * One-time schema pass, run by background.js on install/startup/wake: fold an
+   * old payload through today's normalizer (dropping fields that no longer
+   * exist) and stamp the version so it never runs again.  It does not touch
+   * an explicit `rememberPerChannel` choice — capture is OFF by default and whatever is stored is
+   * the user's choice, whichever way it points.
+   *
+   * v3, once: the installer used to write "this session" into every new install,
+   * so a stored `session` was not something the user picked — it becomes
+   * permanent.  A global width still sitting on the old 55% default moves to
+   * the new one.  Channel layouts and presets keep the width they were given.
+   */
+  function runSchemaMigrations() {
+    return storageGet([SCHEMA_VERSION_KEY, PREFS_KEY, STORAGE_MODE_KEY]).then(function (data) {
+      var current = typeof data[SCHEMA_VERSION_KEY] === "number" ? data[SCHEMA_VERSION_KEY] : 1;
+      if (current >= SCHEMA_VERSION) return { migrated: false, from: current };
+
+      var payload = {};
+      if (data[PREFS_KEY]) {
+        payload[PREFS_KEY] = normalizePrefs(data[PREFS_KEY]);
+        if (current < 3 && Math.abs(payload[PREFS_KEY].playerWidthPercent - OLD_DEFAULT_WIDTH) < 1e-9) {
+          payload[PREFS_KEY].playerWidthPercent = DEFAULT_WIDTH;
+        }
+      }
+      if (current < 3 && data[STORAGE_MODE_KEY] === "session") {
+        payload[STORAGE_MODE_KEY] = "permanent";
+      }
+      payload[SCHEMA_VERSION_KEY] = SCHEMA_VERSION;
+
+      return storageSet(payload).then(function () {
+        return { migrated: true, from: current, to: SCHEMA_VERSION };
+      });
     });
   }
 
@@ -176,10 +266,6 @@
     }
   }
 
-  function emptyMemory() {
-    return { videos: {}, channels: {}, defaultProfile: null };
-  }
-
   function isUcChannelId(id) {
     return typeof id === "string" && /^UC[\w-]{20,}$/i.test(id);
   }
@@ -193,47 +279,39 @@
     return ids[0];
   }
 
+  /**
+   * Merge layout entries that belong to the same channel: the newest layout
+   * wins for the layout fields, while labels and aliases are unioned.
+   */
   function mergeChannelEntries(entries) {
     var list = (entries || []).filter(Boolean);
-    if (!list.length) {
-      return {
-        playerWidthPercent: DEFAULT_WIDTH,
-        activeTab: "description",
-        updatedAt: 0,
-        label: null,
-        aliases: [],
-        addedManually: false,
-      };
-    }
-    // Newest layout wins for width/tab
+    if (!list.length) return normalizeProfile({});
+
     list = list.slice().sort(function (a, b) {
       return (b.updatedAt || 0) - (a.updatedAt || 0);
     });
-    var newest = list[0];
-    var aliases = {};
-    var label = null;
-    var addedManually = false;
-    list.forEach(function (e) {
-      if (e.addedManually || e.manual) addedManually = true;
-      if (!label && e.label) label = e.label;
-      if (Array.isArray(e.aliases)) {
-        e.aliases.forEach(function (a) { if (a) aliases[a] = true; });
+
+    var merged = normalizeProfile(list[0]);
+    var aliases = [];
+    var seen = {};
+    var label = merged.label || null;
+
+    list.forEach(function (entry) {
+      if (!label && entry.label) label = entry.label;
+      (entry.aliases || []).forEach(function (a) {
+        if (a && !seen[a]) { seen[a] = true; aliases.push(a); }
+      });
+    });
+    // Prefer a real name for display; fall back to an @handle
+    if (!label) {
+      for (var i = 0; i < aliases.length; i++) {
+        if (aliases[i].charAt(0) === "@") { label = aliases[i]; break; }
       }
-    });
-    // Prefer @handle as display label when present
-    Object.keys(aliases).forEach(function (a) {
-      if (a.charAt(0) === "@" && !label) label = a;
-    });
-    return {
-      playerWidthPercent: typeof newest.playerWidthPercent === "number"
-        ? newest.playerWidthPercent
-        : DEFAULT_WIDTH,
-      activeTab: newest.activeTab || "description",
-      updatedAt: newest.updatedAt || 0,
-      label: label,
-      aliases: Object.keys(aliases),
-      addedManually: addedManually,
-    };
+    }
+
+    merged.label = label;
+    merged.aliases = aliases;
+    return merged;
   }
 
   /**
@@ -325,98 +403,538 @@
     return map;
   }
 
-  function findChannelEntry(channels, relatedIds) {
-    channels = channels || {};
-    relatedIds = Array.isArray(relatedIds) ? relatedIds : [];
-    var i;
-    for (i = 0; i < relatedIds.length; i++) {
-      if (channels[relatedIds[i]]) {
-        return { key: relatedIds[i], entry: channels[relatedIds[i]] };
+  /**
+   * Fold the removed `ytspMemory` store into channel layouts.
+   *
+   * Memory only ever held a width and an opening tab, so each entry becomes a
+   * layout carrying the global default's tabs (that is what the channel showed)
+   * plus that width/opening tab.  Channels the user added by hand in Settings
+   * stay saved layouts; silently remembered ones become automatic.  Runs once,
+   * and is a no-op once the legacy key is gone.
+   */
+  function migrateMemoryToChannelLayouts() {
+    return storageGet([LEGACY_MEMORY_KEY, PREFS_KEY, PROFILES_KEY]).then(function (data) {
+      var legacy = data[LEGACY_MEMORY_KEY];
+      if (!legacy || typeof legacy !== "object") return { migrated: 0 };
+
+      var prefs = normalizePrefs(data[PREFS_KEY]);
+      var layouts = normalizeProfiles(data[PROFILES_KEY]);
+      var old = consolidateChannels(legacy.channels || {}, null);
+      var migrated = 0;
+
+      Object.keys(old).forEach(function (key) {
+        if (layouts[key]) return;
+        var entry = old[key] || {};
+        layouts[key] = normalizeProfile({
+          tabOrder: prefs.tabOrder,
+          tabVisibility: prefs.tabVisibility,
+          playerWidthPercent: entry.playerWidthPercent,
+          activeTab: entry.activeTab,
+          label: entry.label || null,
+          aliases: entry.aliases || [],
+          draft: !(entry.addedManually || entry.manual),
+          updatedAt: entry.updatedAt || Date.now(),
+        });
+        migrated++;
+      });
+
+      var payload = {};
+      payload[PROFILES_KEY] = pruneProfiles(layouts);
+      // Rewrite prefs too, so the removed `memoryMode` field stops being carried.
+      // (Only when prefs exist — never resurrect them in session mode.)
+      if (data[PREFS_KEY]) payload[PREFS_KEY] = prefs;
+
+      return storageSet(payload).then(function () {
+        return storageRemove([LEGACY_MEMORY_KEY]).then(function () {
+          return { migrated: migrated };
+        });
+      });
+    });
+  }
+
+  // ── Layout presets ───────────────────────────────────────────
+  // A preset is a named template — tab set, their order, the player width and
+  // the tab that opens — that can be applied to the global default or to any
+  // single channel.  The built-ins are seeded into storage once, so they behave
+  // exactly like presets the user made: renameable, deleteable, restorable.
+
+  function newPresetId(name) {
+    var slug = String(name || "layout")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 24);
+    return "preset-" + (slug || "layout") + "-" + Date.now().toString(36) +
+      "-" + Math.random().toString(36).slice(2, 6);
+  }
+
+  function normalizePreset(raw, fallbackId) {
+    var src = raw && typeof raw === "object" ? raw : {};
+    // Reuse the channel-layout rules wholesale: known tabs only, at least one
+    // visible, the width clamped, and an opening tab that is always available.
+    var base = normalizeProfile(src);
+    var name = typeof src.name === "string" ? src.name.trim().slice(0, 60) : "";
+    var id = typeof src.id === "string" && src.id ? src.id : (fallbackId || newPresetId(name));
+    return {
+      id: id,
+      name: name || "Untitled preset",
+      builtIn: src.builtIn === true,
+      tabOrder: base.tabOrder,
+      tabVisibility: base.tabVisibility,
+      playerWidthPercent: base.playerWidthPercent,
+      activeTab: base.activeTab,
+      updatedAt: typeof src.updatedAt === "number" ? src.updatedAt : 0,
+    };
+  }
+
+  function normalizePresets(raw) {
+    var out = {};
+    if (!raw || typeof raw !== "object") return out;
+    Object.keys(raw).forEach(function (key) {
+      var item = raw[key];
+      if (!key || !item || typeof item !== "object") return;
+      var preset = normalizePreset(item, key);
+      out[preset.id] = preset;
+    });
+    return prunePresets(out);
+  }
+
+  function prunePresets(map) {
+    var keys = Object.keys(map);
+    if (keys.length <= PRESETS_MAX) return map;
+    keys.sort(function (a, b) {
+      return (map[a].updatedAt || 0) - (map[b].updatedAt || 0);
+    });
+    for (var i = 0; i < keys.length - PRESETS_MAX; i++) delete map[keys[i]];
+    return map;
+  }
+
+  /** One template: `show` is the tab set, in the order it should appear. */
+  function presetSpec(id, name, show, openTab, width) {
+    var order = show.concat(ALL_TABS.filter(function (t) { return show.indexOf(t) === -1; }));
+    var visibility = {};
+    ALL_TABS.forEach(function (t) { visibility[t] = show.indexOf(t) !== -1; });
+    return normalizePreset({
+      id: id,
+      name: name,
+      builtIn: true,
+      tabOrder: order,
+      tabVisibility: visibility,
+      playerWidthPercent: width,
+      activeTab: openTab,
+    }, id);
+  }
+
+  /**
+   * Shipped preset widths.
+   *
+   * A preset is mostly about how big the video is, so these are deliberately
+   * roomier than the global default.  "Default" is the one exception: it turns
+   * the most tabs on, so it leaves a little more room for them.
+   */
+  var PRESET_WIDTH = 0.75;
+  var PRESET_WIDTH_WIDE = 0.8;
+
+  function builtInPresets() {
+    return [
+      presetSpec("builtin-default", "Default", [
+        "description", "comments", "ycs", "chapters",
+        "transcript", "ask", "related", "playlist", "chat",
+      ], "description", PRESET_WIDTH),
+      presetSpec("builtin-live-chat", "Live chat", [
+        "chat", "description",
+      ], "chat", PRESET_WIDTH_WIDE),
+      presetSpec("builtin-music", "Music", [
+        "related", "description", "comments",
+      ], "related", PRESET_WIDTH_WIDE),
+      presetSpec("builtin-minimal", "Minimal", ["comments"], "comments", PRESET_WIDTH_WIDE),
+    ];
+  }
+
+  /**
+   * Version of the preset store itself (the layout schema is versioned apart).
+   *
+   * Bumping this is what re-syncs the shipped presets on the next read, so it is
+   * also what makes a change to builtInPresets() reach an install that already
+   * ran an earlier tidy-up — the refresh is gated on the version.
+   *
+   * v2 retired the Reading preset and widened the shipped ones.
+   * v3 widened Live chat and turned comments on in Music.
+   */
+  var PRESET_STORE_VERSION = 3;
+
+  function defaultPresetStore() {
+    var items = {};
+    builtInPresets().forEach(function (preset) { items[preset.id] = preset; });
+    return { version: PRESET_STORE_VERSION, seeded: true, items: items };
+  }
+
+  /**
+   * Bring the shipped presets up to date without ever touching the user's own.
+   *
+   * The only preset this edits is one nobody has changed: seeding writes
+   * `updatedAt: 0`, while every rename or edit stamps a real time, so a preset
+   * the user made their own is left exactly as it is.  A missing preset is never
+   * resurrected here — deleting a built-in has to stick, and Restore is how the
+   * user asks for them back.
+   */
+  function refreshBuiltInPresets(items) {
+    var specs = {};
+    builtInPresets().forEach(function (preset) { specs[preset.id] = preset; });
+
+    // v2 retired the Reading preset.
+    var reading = items["builtin-reading"];
+    if (reading && (reading.updatedAt || 0) === 0) delete items["builtin-reading"];
+
+    Object.keys(specs).forEach(function (id) {
+      var current = items[id];
+      if (!current || (current.updatedAt || 0) !== 0) return;
+      items[id] = specs[id];
+    });
+    return items;
+  }
+
+  /**
+   * `seeded` is what makes a deleted built-in stay deleted: a store that has
+   * been seeded is never topped up again, so an empty list means the user
+   * removed them all (Restore brings them back on purpose).
+   */
+  function normalizePresetStore(raw) {
+    var src = raw && typeof raw === "object" ? raw : null;
+    var version = src && typeof src.version === "number" ? src.version : 1;
+    var out = {
+      version: PRESET_STORE_VERSION,
+      seeded: src ? src.seeded === true : false,
+      items: src ? normalizePresets(src.items) : {},
+    };
+    if (version < PRESET_STORE_VERSION) refreshBuiltInPresets(out.items);
+    if (!out.seeded) {
+      builtInPresets().forEach(function (preset) {
+        if (!out.items[preset.id]) out.items[preset.id] = preset;
+      });
+      out.seeded = true;
+    }
+    return out;
+  }
+
+  function savePresets(store) {
+    var normalized = normalizePresetStore(store);
+    var payload = {};
+    payload[PRESETS_KEY] = normalized;
+    return storageSet(payload).then(function () { return normalized; });
+  }
+
+  function loadPresets() {
+    return storageGet([PRESETS_KEY]).then(function (result) {
+      var stored = result[PRESETS_KEY];
+      var store = normalizePresetStore(stored);
+      // Write the seeding (and the v2 tidy-up) back on first read, so deleting
+      // a built-in sticks and the retired preset is gone for good.
+      if (!stored || stored.seeded !== true || stored.version !== PRESET_STORE_VERSION) {
+        return savePresets(store);
+      }
+      return store;
+    });
+  }
+
+  /** A preset's layout fields, in the shape the prefs/layout stores use. */
+  function presetLayout(preset) {
+    var base = normalizePreset(preset);
+    return {
+      tabOrder: base.tabOrder.slice(),
+      tabVisibility: Object.assign({}, base.tabVisibility),
+      playerWidthPercent: base.playerWidthPercent,
+      activeTab: base.activeTab,
+    };
+  }
+
+  function makePresetFromLayout(name, layout) {
+    return normalizePreset({
+      id: newPresetId(name),
+      name: name,
+      builtIn: false,
+      tabOrder: layout.tabOrder,
+      tabVisibility: layout.tabVisibility,
+      playerWidthPercent: layout.playerWidthPercent,
+      activeTab: layout.activeTab,
+      updatedAt: Date.now(),
+    });
+  }
+
+  /**
+   * Edit one preset in place — the tabs it turns on, their order, the player
+   * width and the tab it opens.  Settings edits a preset with the same controls
+   * as a channel layout, so this is the storage half of that: the returned
+   * store is normalized, and the edit stamps `updatedAt` so a later import that
+   * merges cannot quietly undo it.
+   */
+  function updatePreset(store, id, patch) {
+    var next = normalizePresetStore(store);
+    var current = next.items[id];
+    if (!current) return next;
+    var merged = Object.assign({}, current, patch || {});
+    merged.updatedAt = Date.now();
+    next.items[id] = normalizePreset(merged, id);
+    return next;
+  }
+
+  // ── Backup: export / import everything ───────────────────────
+
+  var BACKUP_FORMAT = "youtube-side-panel-backup";
+  var BACKUP_VERSION = 1;
+
+  function extensionVersion() {
+    try {
+      if (chrome && chrome.runtime && chrome.runtime.getManifest) {
+        return chrome.runtime.getManifest().version || null;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /** Everything the extension stores, as one plain object. */
+  function buildBackup() {
+    return Promise.all([
+      loadState(),
+      loadChannelProfiles(),
+      loadPresets(),
+    ]).then(function (parts) {
+      return {
+        format: BACKUP_FORMAT,
+        version: BACKUP_VERSION,
+        extensionVersion: extensionVersion(),
+        exportedAt: new Date().toISOString(),
+        storageMode: parts[0].mode,
+        prefs: parts[0].prefs,
+        layouts: parts[1],
+        presets: parts[2],
+      };
+    });
+  }
+
+  /** Parse + identify a backup file without touching storage. */
+  function parseBackup(text) {
+    var data;
+    try {
+      data = JSON.parse(String(text == null ? "" : text));
+    } catch (_) {
+      return { ok: false, error: "That file is not valid JSON" };
+    }
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      return { ok: false, error: "That file does not contain a backup" };
+    }
+    if (data.format !== BACKUP_FORMAT) {
+      return { ok: false, error: "Not a YouTube Side Panel backup file" };
+    }
+    return { ok: true, data: data };
+  }
+
+  function mergeLayoutMaps(local, incoming) {
+    var out = Object.assign({}, local || {});
+    Object.keys(incoming || {}).forEach(function (key) {
+      var mine = out[key];
+      var theirs = incoming[key];
+      if (!mine || (theirs.updatedAt || 0) > (mine.updatedAt || 0)) out[key] = theirs;
+    });
+    return out;
+  }
+
+  function mergePresetStores(local, incoming) {
+    var out = normalizePresetStore(local);
+    var items = Object.assign({}, out.items);
+    Object.keys(incoming.items || {}).forEach(function (id) {
+      var theirs = incoming.items[id];
+      if (!items[id] || (theirs.updatedAt || 0) > (items[id].updatedAt || 0)) items[id] = theirs;
+    });
+    out.items = items;
+    return out;
+  }
+
+  /**
+   * Write a backup file over this browser's data.
+   *
+   *   replace — the file becomes the truth: global default, every channel layout
+   *             and every preset move, along with the storage mode.
+   *   merge   — keep this browser's global default and add the file's channel
+   *             layouts and presets, newest layout per channel winning.
+   */
+  function applyBackup(data, options) {
+    options = options || {};
+    var mode = options.mode === "merge" ? "merge" : "replace";
+    var incomingPrefs = data && data.prefs ? normalizePrefs(data.prefs) : null;
+    var incomingLayouts = normalizeProfiles(data && data.layouts);
+    var incomingPresets = normalizePresetStore(data && data.presets);
+
+    return loadState().then(function (current) {
+      var nextPrefs = (mode === "replace" && incomingPrefs) ? incomingPrefs : current.prefs;
+      var nextMode = (mode === "replace" && data && data.storageMode === "permanent")
+        ? "permanent"
+        : current.mode;
+
+      return loadChannelProfiles().then(function (existing) {
+        var layouts = mode === "merge"
+          ? mergeLayoutMaps(existing, incomingLayouts)
+          : incomingLayouts;
+
+        return loadPresets().then(function (existingPresets) {
+          var presets = mode === "merge"
+            ? mergePresetStores(existingPresets, incomingPresets)
+            : incomingPresets;
+
+          return saveFull(nextMode, nextPrefs).then(function (result) {
+            return saveChannelProfiles(layouts).then(function (savedLayouts) {
+              return savePresets(presets).then(function (savedPresets) {
+                // Stamp the schema so the v2 default flip cannot re-run over a
+                // file that was written before it.
+                var payload = {};
+                payload[SCHEMA_VERSION_KEY] = SCHEMA_VERSION;
+                return storageSet(payload).then(function () {
+                  return notifyYouTubeTabs().then(function () {
+                    return {
+                      mode: mode,
+                      storageMode: result.mode,
+                      restoredLayouts: Object.keys(incomingLayouts).length,
+                      totalLayouts: Object.keys(savedLayouts).length,
+                      totalPresets: Object.keys(savedPresets.items).length,
+                    };
+                  });
+                });
+              });
+            });
+          });
+        });
+      });
+    });
+  }
+
+  // ── Channel profiles ─────────────────────────────────────────
+  // The only per-channel system: enabled tabs, their order, player width and
+  // the tab that opens by default.  A channel without one uses the global prefs.
+
+  function normalizeProfile(raw) {
+    var src = raw && typeof raw === "object" ? raw : {};
+
+    var known = {};
+    ALL_TABS.forEach(function (t) { known[t] = true; });
+
+    var order = [];
+    var seen = {};
+    var incoming = Array.isArray(src.tabOrder) ? src.tabOrder : [];
+    incoming.forEach(function (tab) {
+      if (known[tab] && !seen[tab]) {
+        order.push(tab);
+        seen[tab] = true;
+      }
+    });
+    ALL_TABS.forEach(function (tab) {
+      if (!seen[tab]) order.push(tab);
+    });
+
+    var srcVis = src.tabVisibility && typeof src.tabVisibility === "object"
+      ? src.tabVisibility
+      : {};
+    var visibility = {};
+    order.forEach(function (tab) {
+      if (typeof srcVis[tab] === "boolean") visibility[tab] = srcVis[tab];
+      else visibility[tab] = DEFAULT_HIDDEN_TABS.indexOf(tab) === -1;
+    });
+    if (!order.some(function (tab) { return visibility[tab]; })) {
+      visibility[order[0]] = true;
+    }
+
+    var width = typeof src.playerWidthPercent === "number" && isFinite(src.playerWidthPercent)
+      ? src.playerWidthPercent
+      : DEFAULT_WIDTH;
+    width = Math.max(0.15, Math.min(1, width));
+
+    var activeTab = src.activeTab;
+    if (order.indexOf(activeTab) === -1 || !visibility[activeTab]) {
+      activeTab = null;
+      for (var i = 0; i < order.length; i++) {
+        if (visibility[order[i]]) { activeTab = order[i]; break; }
       }
     }
-    var keys = Object.keys(channels);
-    for (i = 0; i < keys.length; i++) {
-      var key = keys[i];
-      var entry = channels[key];
-      var aliases = entry && Array.isArray(entry.aliases) ? entry.aliases : [];
+
+    var aliases = [];
+    if (Array.isArray(src.aliases)) {
+      src.aliases.forEach(function (a) {
+        if (typeof a === "string" && a && aliases.indexOf(a) === -1) aliases.push(a);
+      });
+    }
+
+    return {
+      tabOrder: order,
+      tabVisibility: visibility,
+      playerWidthPercent: width,
+      activeTab: activeTab || order[0],
+      label: typeof src.label === "string" && src.label ? src.label : null,
+      aliases: aliases,
+      // true = created by editing a channel on the page, not saved explicitly.
+      draft: src.draft === true,
+      updatedAt: typeof src.updatedAt === "number" ? src.updatedAt : 0,
+    };
+  }
+
+  function normalizeProfiles(raw) {
+    var out = {};
+    if (!raw || typeof raw !== "object") return out;
+    Object.keys(raw).forEach(function (key) {
+      var profile = raw[key];
+      if (!key || !profile || typeof profile !== "object") return;
+      out[key] = normalizeProfile(profile);
+    });
+    return out;
+  }
+
+  function pruneProfiles(map) {
+    var keys = Object.keys(map);
+    if (keys.length <= PROFILES_MAX) return map;
+    keys.sort(function (a, b) {
+      return (map[a].updatedAt || 0) - (map[b].updatedAt || 0);
+    });
+    var drop = keys.length - PROFILES_MAX;
+    for (var i = 0; i < drop; i++) delete map[keys[i]];
+    return map;
+  }
+
+  /** Best display name for a profile: real name, then @handle, then key. */
+  function profileDisplayName(key, profile) {
+    if (!profile) return key;
+    if (profile.label) return profile.label;
+    var aliases = profile.aliases || [];
+    for (var i = 0; i < aliases.length; i++) {
+      if (aliases[i].charAt(0) === "@") return aliases[i];
+    }
+    return key;
+  }
+
+  function findProfile(map, relatedIds) {
+    map = map || {};
+    relatedIds = Array.isArray(relatedIds) ? relatedIds : [];
+    for (var i = 0; i < relatedIds.length; i++) {
+      if (map[relatedIds[i]]) return { key: relatedIds[i], profile: map[relatedIds[i]] };
+    }
+    var keys = Object.keys(map);
+    for (var k = 0; k < keys.length; k++) {
+      var aliases = map[keys[k]].aliases || [];
       for (var r = 0; r < relatedIds.length; r++) {
-        if (aliases.indexOf(relatedIds[r]) !== -1) {
-          return { key: key, entry: entry };
-        }
+        if (aliases.indexOf(relatedIds[r]) !== -1) return { key: keys[k], profile: map[keys[k]] };
       }
     }
     return null;
   }
 
-  function pruneMap(map, max) {
-    var keys = Object.keys(map);
-    if (keys.length <= max) return map;
-    keys.sort(function (a, b) {
-      return (map[a].updatedAt || 0) - (map[b].updatedAt || 0);
-    });
-    var drop = keys.length - max;
-    for (var i = 0; i < drop; i++) delete map[keys[i]];
-    return map;
-  }
-
-  /** Drop oldest non-manual channels first when over the cap. */
-  function pruneChannelsPreferManual(map, max) {
-    var keys = Object.keys(map);
-    if (keys.length <= max) return map;
-    keys.sort(function (a, b) {
-      var am = map[a].addedManually || map[a].manual ? 1 : 0;
-      var bm = map[b].addedManually || map[b].manual ? 1 : 0;
-      if (am !== bm) return am - bm;
-      return (map[a].updatedAt || 0) - (map[b].updatedAt || 0);
-    });
-    var drop = keys.length - max;
-    for (var i = 0; i < drop; i++) {
-      if ((map[keys[i]].addedManually || map[keys[i]].manual) && keys.length - i <= max) break;
-      delete map[keys[i]];
-    }
-    return map;
-  }
-
-  function normalizeMemory(raw) {
-    if (!raw || typeof raw !== "object") return emptyMemory();
-    var channels = raw.channels && typeof raw.channels === "object" ? raw.channels : {};
-    // Normalize legacy `manual` → `addedManually` and drop duplicate alias keys
-    Object.keys(channels).forEach(function (key) {
-      var e = channels[key];
-      if (!e || typeof e !== "object") return;
-      if (e.manual && !e.addedManually) e.addedManually = true;
-      if (!Array.isArray(e.aliases)) e.aliases = [];
-    });
-    channels = consolidateChannels(channels, null);
-    var videos = raw.videos && typeof raw.videos === "object" ? raw.videos : {};
-    return {
-      videos: pruneMap(videos, MEMORY_MAX_ENTRIES),
-      channels: pruneChannelsPreferManual(channels, MEMORY_MAX_ENTRIES),
-      defaultProfile: raw.defaultProfile && typeof raw.defaultProfile === "object"
-        ? raw.defaultProfile
-        : null,
-    };
-  }
-
-  function loadMemory() {
-    return storageGet([MEMORY_KEY]).then(function (result) {
-      return normalizeMemory(result[MEMORY_KEY]);
+  function loadChannelProfiles() {
+    return storageGet([PROFILES_KEY]).then(function (result) {
+      return normalizeProfiles(result[PROFILES_KEY]);
     });
   }
 
-  function saveMemory(store) {
-    var normalized = normalizeMemory(store);
-    normalized.channels = consolidateChannels(normalized.channels, null);
-    normalized.channels = pruneChannelsPreferManual(normalized.channels, MEMORY_MAX_ENTRIES);
-    normalized.videos = pruneMap(
-      normalized.videos && typeof normalized.videos === "object" ? normalized.videos : {},
-      MEMORY_MAX_ENTRIES
-    );
+  function saveChannelProfiles(profiles) {
+    var normalized = pruneProfiles(normalizeProfiles(profiles));
     var payload = {};
-    payload[MEMORY_KEY] = normalized;
-    return storageSet(payload).then(function (ok) {
-      return notifyYouTubeTabs().then(function () { return ok; });
-    });
+    payload[PROFILES_KEY] = normalized;
+    return storageSet(payload).then(function () { return normalized; });
   }
 
   /**
@@ -523,7 +1041,7 @@
 
   /**
    * Normalize vanity URLs / handles to "@name".
-   * e.g. "http://www.youtube.com/@destiny" → "@destiny"
+   * e.g. "http://www.youtube.com/@name" → "@name"
    */
   function normalizeHandle(value) {
     if (value == null) return null;
@@ -939,23 +1457,25 @@
   }
 
   /**
-   * Measure storage for prefs keys and memory key.
+   * Measure storage for the prefs, channel-layout and preset keys.
    * Uses chrome.storage.local.getBytesInUse when available.
    */
   function getStorageUsage() {
     return new Promise(function (resolve) {
-      var keys = [STORAGE_MODE_KEY, PREFS_KEY, MEMORY_KEY];
+      var keys = [STORAGE_MODE_KEY, PREFS_KEY, PROFILES_KEY, PRESETS_KEY];
       var fallback = function () {
         storageGet(keys).then(function (data) {
           var prefsBytes = estimateBytes({
             mode: data[STORAGE_MODE_KEY],
             prefs: data[PREFS_KEY],
           });
-          var memoryBytes = estimateBytes(data[MEMORY_KEY] || emptyMemory());
+          var layoutsBytes = estimateBytes(data[PROFILES_KEY] || {});
+          var presetsBytes = estimateBytes(data[PRESETS_KEY] || {});
           resolve({
             prefsBytes: prefsBytes,
-            memoryBytes: memoryBytes,
-            totalBytes: prefsBytes + memoryBytes,
+            layoutsBytes: layoutsBytes,
+            presetsBytes: presetsBytes,
+            totalBytes: prefsBytes + layoutsBytes + presetsBytes,
             quotaBytes: chrome.storage.local.QUOTA_BYTES || 5242880,
             estimated: true,
           });
@@ -968,23 +1488,26 @@
       }
 
       try {
-        // Measure prefs-related keys and memory separately
         chrome.storage.local.getBytesInUse([STORAGE_MODE_KEY, PREFS_KEY], function (prefsBytes) {
           if (chrome.runtime.lastError) {
             fallback();
             return;
           }
-          chrome.storage.local.getBytesInUse([MEMORY_KEY], function (memoryBytes) {
+          chrome.storage.local.getBytesInUse([PROFILES_KEY], function (layoutsBytes) {
             if (chrome.runtime.lastError) {
               fallback();
               return;
             }
-            resolve({
-              prefsBytes: prefsBytes || 0,
-              memoryBytes: memoryBytes || 0,
-              totalBytes: (prefsBytes || 0) + (memoryBytes || 0),
-              quotaBytes: chrome.storage.local.QUOTA_BYTES || 5242880,
-              estimated: false,
+            chrome.storage.local.getBytesInUse([PRESETS_KEY], function (presetsBytes) {
+              if (chrome.runtime.lastError) presetsBytes = 0;
+              resolve({
+                prefsBytes: prefsBytes || 0,
+                layoutsBytes: layoutsBytes || 0,
+                presetsBytes: presetsBytes || 0,
+                totalBytes: (prefsBytes || 0) + (layoutsBytes || 0) + (presetsBytes || 0),
+                quotaBytes: chrome.storage.local.QUOTA_BYTES || 5242880,
+                estimated: false,
+              });
             });
           });
         });
@@ -1010,13 +1533,44 @@
     ALL_TABS: ALL_TABS,
     STORAGE_MODE_KEY: STORAGE_MODE_KEY,
     PREFS_KEY: PREFS_KEY,
-    MEMORY_KEY: MEMORY_KEY,
+    PROFILES_KEY: PROFILES_KEY,
+    PRESETS_KEY: PRESETS_KEY,
+    SCHEMA_VERSION: SCHEMA_VERSION,
+    SCHEMA_VERSION_KEY: SCHEMA_VERSION_KEY,
+    runSchemaMigrations: runSchemaMigrations,
+    DEFAULT_HIDDEN_TABS: DEFAULT_HIDDEN_TABS,
+    presetLayout: presetLayout,
+    updatePreset: updatePreset,
+    PRESET_STORE_VERSION: PRESET_STORE_VERSION,
+    builtInPresets: builtInPresets,
+    defaultPresetStore: defaultPresetStore,
+    normalizePreset: normalizePreset,
+    normalizePresets: normalizePresets,
+    loadPresets: loadPresets,
+    savePresets: savePresets,
+    makePresetFromLayout: makePresetFromLayout,
+    newPresetId: newPresetId,
+    BACKUP_FORMAT: BACKUP_FORMAT,
+    buildBackup: buildBackup,
+    parseBackup: parseBackup,
+    applyBackup: applyBackup,
+    normalizeProfile: normalizeProfile,
+    normalizeProfiles: normalizeProfiles,
+    pruneProfiles: pruneProfiles,
+    profileDisplayName: profileDisplayName,
+    findProfile: findProfile,
+    loadChannelProfiles: loadChannelProfiles,
+    saveChannelProfiles: saveChannelProfiles,
+    TAB_LABELS: TAB_LABELS,
+    tabLabel: tabLabel,
     MSG_PREFS_CHANGED: MSG_PREFS_CHANGED,
     DEFAULT_WIDTH: DEFAULT_WIDTH,
     DEFAULT_MIN_SIDEBAR: DEFAULT_MIN_SIDEBAR,
     defaultPrefs: defaultPrefs,
     defaultVisibility: defaultVisibility,
     normalizePrefs: normalizePrefs,
+    /** shared/feature-prefs.js (FIELDS/KEYS/normalize), or null if not loaded. */
+    FEATURES: global.YTSPFeatures || null,
     resetLayoutFields: resetLayoutFields,
     loadState: loadState,
     saveFull: saveFull,
@@ -1025,10 +1579,7 @@
     storageGet: storageGet,
     storageSet: storageSet,
     storageRemove: storageRemove,
-    emptyMemory: emptyMemory,
-    normalizeMemory: normalizeMemory,
-    loadMemory: loadMemory,
-    saveMemory: saveMemory,
+    migrateMemoryToChannelLayouts: migrateMemoryToChannelLayouts,
     parseChannelRef: parseChannelRef,
     discoverRelatedChannels: discoverRelatedChannels,
     formatBytes: formatBytes,
@@ -1037,6 +1588,5 @@
     pickCanonicalChannelId: pickCanonicalChannelId,
     mergeChannelEntries: mergeChannelEntries,
     consolidateChannels: consolidateChannels,
-    findChannelEntry: findChannelEntry,
   };
 })(typeof globalThis !== "undefined" ? globalThis : window);

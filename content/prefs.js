@@ -5,9 +5,15 @@
  *   ytspStorageMode: "session" | "permanent"
  *   ytspPrefs: {
  *     enabled, playerWidthPercent, tabOrder, tabVisibility,
- *     memoryMode, minSidebarWidth, smoothResize
+ *     rememberPerChannel, minSidebarWidth, smoothResize,
+ *     + every field of shared/feature-prefs.js (row fixer, playlist duration,
+ *       playback tweaks), read by their own content scripts
  *   }
- *   ytspMemory: { videos: {}, channels: {} }
+ *   ytspChannelProfiles: { "<canonicalChannelId>": <channel layout> }
+ *
+ * One per-channel system: a channel layout (channel-profiles.js) owns the tabs,
+ * their order, the width and the opening tab for that channel; every channel
+ * without one uses the global prefs above.
  *
  * Session mode: service worker clears ytspPrefs on browser startup.
  */
@@ -20,48 +26,61 @@
 
   var STORAGE_MODE_KEY = "ytspStorageMode";
   var PREFS_KEY = "ytspPrefs";
-  var MEMORY_KEY = "ytspMemory";
+  var SCHEMA_VERSION_KEY = "ytspSchemaVersion";
   var LEGACY_WIDTH_KEY = constants.STORAGE_KEY;
   var MSG_PREFS_CHANGED = "ytsp-prefs-changed";
   var DEFAULT_MIN_SIDEBAR = 280;
-  var MEMORY_MAX_ENTRIES = 80;
+  /** Schema marker stamped by background.js (see loadPrefs). */
+  var SCHEMA_VERSION = 3;
 
   function defaultVisibility() {
     var vis = {};
-    constants.TABS.forEach(function (tab) { vis[tab] = true; });
+    constants.TABS.forEach(function (tab) {
+      vis[tab] = !(constants.DEFAULT_HIDDEN_TABS && constants.DEFAULT_HIDDEN_TABS.has(tab));
+    });
     return vis;
   }
 
+  function withFeatures(prefs, src) {
+    var F = window.YTSPFeatures;
+    return F ? Object.assign(prefs, F.normalize(src)) : prefs;
+  }
+
   function defaultPrefs() {
-    return {
+    return withFeatures({
       enabled: true,
       playerWidthPercent: constants.DEFAULT_PLAYER_WIDTH_FRAC,
       tabOrder: constants.TABS.slice(),
       tabVisibility: defaultVisibility(),
-      memoryMode: "off",
+      /**
+       * Off by default: edits apply to the session until the user saves the
+       * layout (popup) or applies one. Capture requires opting in.
+       */
+      rememberPerChannel: false,
       minSidebarWidth: DEFAULT_MIN_SIDEBAR,
       smoothResize: true,
-    };
+    }, null);
   }
 
   YTSP.prefs = {
     STORAGE_MODE_KEY: STORAGE_MODE_KEY,
     PREFS_KEY: PREFS_KEY,
-    MEMORY_KEY: MEMORY_KEY,
     MSG_PREFS_CHANGED: MSG_PREFS_CHANGED,
     DEFAULTS: defaultPrefs(),
   };
 
   YTSP.prefsState = {
-    storageMode: "session",
+    storageMode: "permanent",
     enabled: true,
     playerWidthPercent: constants.DEFAULT_PLAYER_WIDTH_FRAC,
     tabOrder: constants.TABS.slice(),
     tabVisibility: defaultVisibility(),
-    memoryMode: "off",
+    rememberPerChannel: false,
     minSidebarWidth: DEFAULT_MIN_SIDEBAR,
     smoothResize: true,
   };
+  /** Feature fields (shared/feature-prefs.js), carried through every save untouched. */
+  YTSP.featureState = withFeatures({}, null);
 
   function promisifyGet(keys) {
     return new Promise(function (resolve) {
@@ -112,6 +131,10 @@
     var srcVis = src.tabVisibility && typeof src.tabVisibility === "object" ? src.tabVisibility : {};
     order.forEach(function (tab) {
       if (typeof srcVis[tab] === "boolean") visibility[tab] = srcVis[tab];
+      // Tabs the user has never configured stay at their default-off value
+      else if (constants.DEFAULT_HIDDEN_TABS && constants.DEFAULT_HIDDEN_TABS.has(tab)) {
+        visibility[tab] = false;
+      }
     });
     if (!order.some(function (tab) { return visibility[tab]; })) {
       visibility[order[0]] = true;
@@ -122,23 +145,23 @@
       : defaults.playerWidthPercent;
     width = Math.max(0.15, Math.min(1, width));
 
-    var memoryMode = src.memoryMode;
-    if (memoryMode !== "video" && memoryMode !== "channel") memoryMode = "off";
+    // Capture is opt-in, matching the popup/options schema.
+    var rememberPerChannel = src.rememberPerChannel === true;
 
     var minSidebar = typeof src.minSidebarWidth === "number" && isFinite(src.minSidebarWidth)
       ? Math.round(src.minSidebarWidth)
       : defaults.minSidebarWidth;
     minSidebar = Math.max(200, Math.min(480, minSidebar));
 
-    return {
+    return withFeatures({
       enabled: src.enabled !== false,
       playerWidthPercent: width,
       tabOrder: order,
       tabVisibility: visibility,
-      memoryMode: memoryMode,
+      rememberPerChannel: rememberPerChannel,
       minSidebarWidth: minSidebar,
       smoothResize: src.smoothResize !== false,
-    };
+    }, src);
   };
 
   function applyToState(prefs, mode) {
@@ -147,10 +170,28 @@
     YTSP.prefsState.playerWidthPercent = prefs.playerWidthPercent;
     YTSP.prefsState.tabOrder = prefs.tabOrder.slice();
     YTSP.prefsState.tabVisibility = Object.assign({}, prefs.tabVisibility);
-    YTSP.prefsState.memoryMode = prefs.memoryMode;
+    YTSP.prefsState.rememberPerChannel = prefs.rememberPerChannel === true;
     YTSP.prefsState.minSidebarWidth = prefs.minSidebarWidth;
     YTSP.prefsState.smoothResize = prefs.smoothResize !== false;
-    state.playerWidthPercent = prefs.playerWidthPercent;
+    YTSP.featureState = withFeatures({}, prefs);
+    /*
+     * prefsState is the GLOBAL default, but the live width belongs to whatever
+     * owns the page right now: while a channel layout is active it supplies the
+     * width, and overwriting it here is what made the pane resize to the global
+     * width and snap back a moment later.
+     *
+     * loadPrefs runs on every chrome.storage change (reloadPrefsAndApply applies
+     * the layout synchronously and only re-resolves the channel afterwards), so
+     * any write from the popup or Settings — toggling a tab is one — used
+     * to slide the whole pane.  In 1.8.0 there were no channel layouts, so the
+     * global width was always the live width and the same code was a no-op.
+     */
+    var layout = YTSP.channelProfileState && YTSP.channelProfileState.active;
+    if (layout && typeof layout.playerWidthPercent === "number") {
+      state.playerWidthPercent = layout.playerWidthPercent;
+    } else {
+      state.playerWidthPercent = prefs.playerWidthPercent;
+    }
     state.enabled = YTSP.prefsState.enabled;
     // Reflect enable flag on chrome immediately if UI already exists
     if (state.isUIReady && YTSP.dom) {
@@ -165,26 +206,56 @@
   }
 
   function prefsPayload() {
-    return {
+    return Object.assign({}, YTSP.featureState, {
       enabled: YTSP.prefsState.enabled !== false,
       playerWidthPercent: YTSP.prefsState.playerWidthPercent,
       tabOrder: YTSP.prefsState.tabOrder.slice(),
       tabVisibility: Object.assign({}, YTSP.prefsState.tabVisibility),
-      memoryMode: YTSP.prefsState.memoryMode || "off",
+      rememberPerChannel: YTSP.prefsState.rememberPerChannel === true,
       minSidebarWidth: YTSP.prefsState.minSidebarWidth || DEFAULT_MIN_SIDEBAR,
       smoothResize: YTSP.prefsState.smoothResize !== false,
-    };
+    });
   }
 
+  // ── Effective prefs (global prefs + optional channel-profile overlay) ──
+  // A channel profile (see channel-profiles.js) replaces tab order/visibility
+  // for the video's channel.  Every existing consumer of getVisibleTabs() /
+  // isTabVisible() therefore becomes profile-aware without further changes.
+
+  function activeChannelProfile() {
+    var overlay = YTSP.channelProfileState;
+    return overlay && overlay.active ? overlay.active : null;
+  }
+
+  YTSP.isChannelProfileActive = function () {
+    return !!activeChannelProfile();
+  };
+
+  YTSP.getEffectiveTabOrder = function () {
+    var profile = activeChannelProfile();
+    if (profile && Array.isArray(profile.tabOrder) && profile.tabOrder.length) {
+      return profile.tabOrder;
+    }
+    return YTSP.prefsState.tabOrder;
+  };
+
+  YTSP.getEffectiveTabVisibility = function () {
+    var profile = activeChannelProfile();
+    if (profile && profile.tabVisibility) return profile.tabVisibility;
+    return YTSP.prefsState.tabVisibility;
+  };
+
   YTSP.getVisibleTabs = function () {
-    return YTSP.prefsState.tabOrder.filter(function (tab) {
-      return YTSP.prefsState.tabVisibility[tab] !== false;
+    var order = YTSP.getEffectiveTabOrder();
+    var visibility = YTSP.getEffectiveTabVisibility();
+    return order.filter(function (tab) {
+      return visibility[tab] !== false;
     });
   };
 
   YTSP.isTabVisible = function (tab) {
-    return YTSP.prefsState.tabVisibility[tab] !== false &&
-      YTSP.prefsState.tabOrder.indexOf(tab) !== -1;
+    return YTSP.getEffectiveTabVisibility()[tab] !== false &&
+      YTSP.getEffectiveTabOrder().indexOf(tab) !== -1;
   };
 
   YTSP.isExtensionEnabled = function () {
@@ -205,9 +276,15 @@
     return prefs;
   }
 
+  /**
+   * Read path: today's defaults, applied to whatever is stored, so the popup,
+   * Settings and a YouTube tab all agree even if the service worker has not
+   * done its own pass yet.  Nothing is forced — an explicit choice is read as
+   * it stands.
+   */
   YTSP.loadPrefs = function () {
-    return promisifyGet([STORAGE_MODE_KEY, PREFS_KEY]).then(function (result) {
-      var mode = result[STORAGE_MODE_KEY] === "permanent" ? "permanent" : "session";
+    return promisifyGet([STORAGE_MODE_KEY, PREFS_KEY, SCHEMA_VERSION_KEY]).then(function (result) {
+      var mode = result[STORAGE_MODE_KEY] === "session" ? "session" : "permanent";
       var hadStored = !!result[PREFS_KEY];
       var prefs = YTSP.normalizePrefs(result[PREFS_KEY]);
       if (!hadStored) prefs = migrateLegacyWidth(prefs);
@@ -222,6 +299,24 @@
     var payload = {};
     payload[PREFS_KEY] = prefsPayload();
     return promisifySet(payload);
+  };
+
+  /**
+   * Snapshot the layout currently in effect (tab set, order, width) as the
+   * GLOBAL default — the layout every channel without its own profile uses.
+   *
+   * Called by the popup's explicit "Save as global default" action, which is
+   * the only way to redefine the global arrangement while a channel profile is
+   * active (otherwise popup edits would go to the profile).
+   */
+  YTSP.saveGlobalLayoutFromCurrent = function () {
+    return YTSP.savePrefs({
+      tabOrder: YTSP.getEffectiveTabOrder(),
+      tabVisibility: YTSP.getEffectiveTabVisibility(),
+      playerWidthPercent: state.playerWidthPercent,
+    }).then(function () {
+      return typeof YTSP.releaseSessionLayer === "function" ? YTSP.releaseSessionLayer() : null;
+    }).then(function () { return true; });
   };
 
   /** Reset tab order, visibility, and width to defaults (keeps other settings). */
@@ -311,8 +406,11 @@
         prev.enabled !== next.enabled;
       YTSP.applyPrefsToUI({ rebuildTabs: rebuild, animate: true });
 
-      if (YTSP.isExtensionEnabled() && state.isOnWatchPage && typeof YTSP.restoreMemoryForCurrentVideo === "function") {
-        YTSP.restoreMemoryForCurrentVideo();
+      if (!YTSP.isExtensionEnabled() || !state.isOnWatchPage) return;
+
+      // Re-apply the channel layout: loadPrefs just restored the global values.
+      if (typeof YTSP.resolveChannelProfileForCurrentVideo === "function") {
+        YTSP.resolveChannelProfileForCurrentVideo({ keepTab: true });
       }
     });
   };
@@ -321,8 +419,7 @@
     if (chrome.storage && chrome.storage.onChanged) {
       chrome.storage.onChanged.addListener(function (changes, areaName) {
         if (areaName !== "local") return;
-        if (!changes[STORAGE_MODE_KEY] && !changes[PREFS_KEY] && !changes[MEMORY_KEY]) return;
-        // Memory-only writes shouldn't full-reload UI thrash; still ok to reload prefs
+        if (!changes[STORAGE_MODE_KEY] && !changes[PREFS_KEY]) return;
         if (changes[PREFS_KEY] || changes[STORAGE_MODE_KEY]) {
           YTSP.reloadPrefsAndApply(true);
         }
@@ -344,51 +441,30 @@
     return YTSP.loadPrefs();
   };
 
-  YTSP.saveWidth = function () {
+  /**
+   * Store the split.  `percent` is for a deliberate value (the double-click
+   * reset): the live width may have been clamped to keep the sidebar usable,
+   * and storing the clamped number would shrink the player on a wider window.
+   */
+  YTSP.saveWidth = function (percent) {
     var viewportWidth = document.documentElement.clientWidth;
     if (viewportWidth > 0) {
-      state.playerWidthPercent = state.playerWidth / viewportWidth;
-      return YTSP.savePrefs({ playerWidthPercent: state.playerWidthPercent }).then(function () {
-        if (typeof YTSP.rememberCurrentLayout === "function") {
-          return YTSP.rememberCurrentLayout();
-        }
-      });
+      state.playerWidthPercent = typeof percent === "number"
+        ? percent
+        : state.playerWidth / viewportWidth;
+      // The width belongs to whatever the user is looking at: on a video that
+      // is the video's channel (channel-profiles.js creates a layer if needed),
+      // otherwise the global default.  Nothing here can overwrite the global
+      // default while the user is setting up a channel.
+      if (typeof YTSP.recordChannelWidth === "function") {
+        return YTSP.recordChannelWidth(state.playerWidthPercent);
+      }
+      return YTSP.savePrefs({ playerWidthPercent: state.playerWidthPercent });
     }
     return Promise.resolve();
   };
 
-  // ── Per-video / per-channel memory ────────────────────────────
-  // One channel = one entry under a canonical UC… id when possible.
-  // @handles live in entry.aliases (not separate rows).
-
-  function emptyMemory() {
-    return { videos: {}, channels: {}, defaultProfile: null };
-  }
-
-  function applyLayoutEntry(entry) {
-    if (!entry) return false;
-    var width = typeof entry.playerWidthPercent === "number" ? entry.playerWidthPercent : null;
-    var tab = entry.activeTab;
-    var applied = false;
-
-    if (width != null && isFinite(width)) {
-      state.playerWidthPercent = Math.max(0.15, Math.min(1, width));
-      YTSP.prefsState.playerWidthPercent = state.playerWidthPercent;
-      applied = true;
-    }
-
-    if (tab && typeof YTSP.isTabVisible === "function" && YTSP.isTabVisible(tab)) {
-      if (typeof YTSP.switchTab === "function") {
-        YTSP.switchTab(tab, { force: true, skipMemory: true });
-      } else {
-        state.activeTab = tab;
-      }
-      applied = true;
-    } else if (applied && state.isOnWatchPage && typeof YTSP.applyLayout === "function") {
-      YTSP.applyLayout({ animate: true });
-    }
-    return applied;
-  }
+  // ── Channel identity helpers (shared with channel-profiles.js) ─
 
   function isUcChannelId(id) {
     return typeof id === "string" && /^UC[\w-]{20,}$/i.test(id);
@@ -402,183 +478,12 @@
     return ids[0];
   }
 
-  function mergeChannelEntries(entries) {
-    var list = (entries || []).filter(Boolean);
-    if (!list.length) {
-      return {
-        playerWidthPercent: constants.DEFAULT_PLAYER_WIDTH_FRAC,
-        activeTab: "description",
-        updatedAt: 0,
-        label: null,
-        aliases: [],
-        addedManually: false,
-      };
-    }
-    list = list.slice().sort(function (a, b) {
-      return (b.updatedAt || 0) - (a.updatedAt || 0);
-    });
-    var newest = list[0];
-    var aliases = {};
-    var label = null;
-    var addedManually = false;
-    list.forEach(function (e) {
-      if (e.addedManually || e.manual) addedManually = true;
-      if (!label && e.label) label = e.label;
-      if (Array.isArray(e.aliases)) {
-        e.aliases.forEach(function (a) { if (a) aliases[a] = true; });
-      }
-    });
-    Object.keys(aliases).forEach(function (a) {
-      if (a.charAt(0) === "@" && !label) label = a;
-    });
-    return {
-      playerWidthPercent: typeof newest.playerWidthPercent === "number"
-        ? newest.playerWidthPercent
-        : constants.DEFAULT_PLAYER_WIDTH_FRAC,
-      activeTab: newest.activeTab || "description",
-      updatedAt: newest.updatedAt || 0,
-      label: label,
-      aliases: Object.keys(aliases),
-      addedManually: addedManually,
-    };
-  }
-
-  function consolidateChannels(channels, relatedIds) {
-    var map = channels && typeof channels === "object" ? Object.assign({}, channels) : {};
-    relatedIds = Array.isArray(relatedIds) ? relatedIds.filter(Boolean) : [];
-
-    function entryAliases(key, entry) {
-      var set = {};
-      set[key] = true;
-      if (entry && Array.isArray(entry.aliases)) {
-        entry.aliases.forEach(function (a) { if (a) set[a] = true; });
-      }
-      return set;
-    }
-
-    if (relatedIds.length) {
-      var groupKeys = {};
-      relatedIds.forEach(function (id) {
-        if (map[id]) groupKeys[id] = true;
-      });
-      Object.keys(map).forEach(function (key) {
-        var als = entryAliases(key, map[key]);
-        relatedIds.forEach(function (id) {
-          if (als[id]) groupKeys[key] = true;
-        });
-      });
-      var keys = Object.keys(groupKeys);
-      if (keys.length) {
-        var merged = mergeChannelEntries(keys.map(function (k) { return map[k]; }));
-        var allIds = {};
-        keys.forEach(function (k) { allIds[k] = true; });
-        relatedIds.forEach(function (id) { allIds[id] = true; });
-        merged.aliases.forEach(function (a) { allIds[a] = true; });
-        var canonical = pickCanonicalChannelId(Object.keys(allIds));
-        if (canonical) {
-          delete allIds[canonical];
-          merged.aliases = Object.keys(allIds);
-          merged.aliases.forEach(function (a) {
-            if (a.charAt(0) === "@") merged.label = merged.label || a;
-          });
-          keys.forEach(function (k) { delete map[k]; });
-          merged.aliases.forEach(function (a) { delete map[a]; });
-          map[canonical] = merged;
-        }
-      }
-    }
-
-    var changed = true;
-    while (changed) {
-      changed = false;
-      var keys2 = Object.keys(map);
-      outer: for (var i = 0; i < keys2.length; i++) {
-        for (var j = i + 1; j < keys2.length; j++) {
-          var a = keys2[i];
-          var b = keys2[j];
-          if (!map[a] || !map[b]) continue;
-          var setA = entryAliases(a, map[a]);
-          var setB = entryAliases(b, map[b]);
-          var overlap = Object.keys(setA).some(function (k) { return setB[k]; });
-          if (!overlap) continue;
-          var merged2 = mergeChannelEntries([map[a], map[b]]);
-          var union = Object.assign({}, setA, setB);
-          var canonical2 = pickCanonicalChannelId(Object.keys(union)) || a;
-          delete union[canonical2];
-          merged2.aliases = Object.keys(union);
-          delete map[a];
-          delete map[b];
-          merged2.aliases.forEach(function (al) { delete map[al]; });
-          map[canonical2] = merged2;
-          changed = true;
-          break outer;
-        }
-      }
-    }
-    return map;
-  }
-
-  function findChannelEntry(channels, relatedIds) {
-    channels = channels || {};
-    relatedIds = Array.isArray(relatedIds) ? relatedIds : [];
-    var i;
-    for (i = 0; i < relatedIds.length; i++) {
-      if (channels[relatedIds[i]]) {
-        return { key: relatedIds[i], entry: channels[relatedIds[i]] };
-      }
-    }
-    var keys = Object.keys(channels);
-    for (i = 0; i < keys.length; i++) {
-      var key = keys[i];
-      var entry = channels[key];
-      var aliases = entry && Array.isArray(entry.aliases) ? entry.aliases : [];
-      for (var r = 0; r < relatedIds.length; r++) {
-        if (aliases.indexOf(relatedIds[r]) !== -1) {
-          return { key: key, entry: entry };
-        }
-      }
-    }
-    return null;
-  }
-
-  function pruneMap(map, max) {
-    var keys = Object.keys(map);
-    if (keys.length <= max) return map;
-    keys.sort(function (a, b) {
-      return (map[a].updatedAt || 0) - (map[b].updatedAt || 0);
-    });
-    var drop = keys.length - max;
-    for (var i = 0; i < drop; i++) delete map[keys[i]];
-    return map;
-  }
-
-  function pruneChannelsPreferManual(map, max) {
-    var keys = Object.keys(map);
-    if (keys.length <= max) return map;
-    keys.sort(function (a, b) {
-      var am = map[a].addedManually || map[a].manual ? 1 : 0;
-      var bm = map[b].addedManually || map[b].manual ? 1 : 0;
-      if (am !== bm) return am - bm;
-      return (map[a].updatedAt || 0) - (map[b].updatedAt || 0);
-    });
-    var drop = keys.length - max;
-    for (var i = 0; i < drop; i++) {
-      if ((map[keys[i]].addedManually || map[keys[i]].manual) && keys.length - i <= max) break;
-      delete map[keys[i]];
-    }
-    return map;
-  }
-
   YTSP.getVideoId = function () {
     try {
       return new URLSearchParams(location.search).get("v") || null;
     } catch (_) {
       return null;
     }
-  };
-
-  YTSP.getChannelId = function () {
-    return pickCanonicalChannelId(YTSP.getChannelIds());
   };
 
   YTSP.getChannelIds = function () {
@@ -614,131 +519,18 @@
     return ucs.concat(others);
   };
 
-  YTSP.loadMemoryStore = function () {
-    return promisifyGet([MEMORY_KEY]).then(function (result) {
-      var raw = result[MEMORY_KEY];
-      if (!raw || typeof raw !== "object") return emptyMemory();
-      var channels = raw.channels && typeof raw.channels === "object" ? raw.channels : {};
-      Object.keys(channels).forEach(function (key) {
-        var e = channels[key];
-        if (!e || typeof e !== "object") return;
-        if (e.manual && !e.addedManually) e.addedManually = true;
-        if (!Array.isArray(e.aliases)) e.aliases = [];
-      });
-      return {
-        videos: raw.videos && typeof raw.videos === "object" ? raw.videos : {},
-        channels: consolidateChannels(channels, null),
-        defaultProfile: raw.defaultProfile && typeof raw.defaultProfile === "object"
-          ? raw.defaultProfile
-          : null,
-      };
-    });
+  /**
+   * The one channel this page belongs to.  Audio Defender keys its per-channel
+   * settings off this (content/audio.js), and it is the id a channel layout is
+   * stored under, so both agree on which channel "here" means.
+   */
+  YTSP.getChannelId = function () {
+    return pickCanonicalChannelId(YTSP.getChannelIds());
   };
 
-  YTSP.rememberCurrentLayout = function () {
-    var mode = YTSP.prefsState.memoryMode;
-    if (mode !== "video" && mode !== "channel") return Promise.resolve();
-    if (!YTSP.isExtensionEnabled()) return Promise.resolve();
-
-    return YTSP.loadMemoryStore().then(function (store) {
-      if (mode === "video") {
-        var videoId = YTSP.getVideoId();
-        if (!videoId) return;
-        var prevV = store.videos[videoId] || {};
-        store.videos[videoId] = {
-          playerWidthPercent: state.playerWidthPercent,
-          activeTab: state.activeTab,
-          updatedAt: Date.now(),
-          label: prevV.label || null,
-        };
-        store.videos = pruneMap(store.videos, MEMORY_MAX_ENTRIES);
-      } else {
-        // Per-channel: ONLY update channels you added manually.
-        // Everyone else updates the shared default profile.
-        var channelIds = YTSP.getChannelIds();
-        store.channels = consolidateChannels(store.channels, channelIds);
-
-        var found = channelIds.length
-          ? findChannelEntry(store.channels, channelIds)
-          : null;
-
-        if (found) {
-          var prevC = found.entry || {};
-          var canonical = isUcChannelId(found.key)
-            ? found.key
-            : (pickCanonicalChannelId(channelIds) || found.key);
-
-          var aliasSet = {};
-          channelIds.forEach(function (id) {
-            if (id !== canonical) aliasSet[id] = true;
-          });
-          if (Array.isArray(prevC.aliases)) {
-            prevC.aliases.forEach(function (a) {
-              if (a && a !== canonical) aliasSet[a] = true;
-            });
-          }
-          Object.keys(aliasSet).forEach(function (a) { delete store.channels[a]; });
-          if (found.key !== canonical) delete store.channels[found.key];
-
-          var label = prevC.label || null;
-          Object.keys(aliasSet).forEach(function (a) {
-            if (a.charAt(0) === "@") label = label || a;
-          });
-
-          store.channels[canonical] = {
-            playerWidthPercent: state.playerWidthPercent,
-            activeTab: state.activeTab,
-            updatedAt: Date.now(),
-            label: label,
-            aliases: Object.keys(aliasSet),
-            addedManually: true,
-          };
-        } else {
-          store.defaultProfile = {
-            playerWidthPercent: state.playerWidthPercent,
-            activeTab: state.activeTab,
-            updatedAt: Date.now(),
-          };
-        }
-        store.channels = pruneChannelsPreferManual(store.channels, MEMORY_MAX_ENTRIES);
-      }
-      var payload = {};
-      payload[MEMORY_KEY] = store;
-      return promisifySet(payload);
-    });
-  };
-
-  YTSP.restoreMemoryForCurrentVideo = function () {
-    var mode = YTSP.prefsState.memoryMode;
-    if (mode !== "video" && mode !== "channel") return Promise.resolve(false);
-    if (!YTSP.isExtensionEnabled()) return Promise.resolve(false);
-
-    return YTSP.loadMemoryStore().then(function (store) {
-      var entry = null;
-      if (mode === "video") {
-        var videoId = YTSP.getVideoId();
-        if (videoId) entry = store.videos[videoId] || null;
-      } else {
-        var channelIds = YTSP.getChannelIds();
-        if (channelIds.length) {
-          var before = JSON.stringify(Object.keys(store.channels).sort());
-          store.channels = consolidateChannels(store.channels, channelIds);
-          store.channels = pruneChannelsPreferManual(store.channels, MEMORY_MAX_ENTRIES);
-          var after = JSON.stringify(Object.keys(store.channels).sort());
-          if (before !== after) {
-            var payload = {};
-            payload[MEMORY_KEY] = store;
-            promisifySet(payload);
-          }
-          var found = findChannelEntry(store.channels, channelIds);
-          entry = found ? found.entry : null;
-        }
-        // Unlisted channels use the shared default profile
-        if (!entry) entry = store.defaultProfile || null;
-      }
-      if (!entry) return false;
-      return applyLayoutEntry(entry);
-    });
-  };
+  // ── Shared helpers for channel-profiles.js ────────────────────
+  YTSP.isUcChannelId = isUcChannelId;
+  YTSP.pickCanonicalChannelId = pickCanonicalChannelId;
+  YTSP.SCHEMA_VERSION = SCHEMA_VERSION;
 
 })();

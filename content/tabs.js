@@ -73,6 +73,40 @@
   YTSP.tabConfig = tabConfig;
 
   var TAB_SCROLL_STEP = 160;
+  /** Breathing room left beside a chip the strip scrolls into view. */
+  var TAB_CHIP_MARGIN = 8;
+  /** The edge arrows lie over the strip: a chip under one is not in view. */
+  var TAB_NAV_WIDTH = 28;
+
+  /**
+   * Bring one chip into view by scrolling the tab strip only, and do nothing at
+   * all when it is already fully visible.  `scrollIntoView` centred the chip on
+   * every switch, which slid the row sideways under the pointer — and a click
+   * that lands on a moving chip is a click the chip never sees.
+   */
+  YTSP.revealTabChip = function (button) {
+    var strip = dom.tabScroll;
+    if (!strip || !button ||
+        typeof button.getBoundingClientRect !== "function" ||
+        typeof strip.getBoundingClientRect !== "function") {
+      return false;
+    }
+
+    var chipRect = button.getBoundingClientRect();
+    var stripRect = strip.getBoundingClientRect();
+    var arrows = dom.tabBar && dom.tabBar.classList;
+    var left = stripRect.left +
+      (arrows && arrows.contains("ytsp-can-scroll-left") ? TAB_NAV_WIDTH : 0);
+    var right = stripRect.right -
+      (arrows && arrows.contains("ytsp-can-scroll-right") ? TAB_NAV_WIDTH : 0);
+    if (chipRect.left >= left && chipRect.right <= right) return false;
+
+    var delta = chipRect.right > right
+      ? chipRect.right - (stripRect.right - TAB_NAV_WIDTH) + TAB_CHIP_MARGIN
+      : chipRect.left - (stripRect.left + TAB_NAV_WIDTH) - TAB_CHIP_MARGIN;
+    strip.scrollLeft += delta;
+    return true;
+  };
 
   /**
    * Horizontal scroll polish for the tab bar:
@@ -131,7 +165,11 @@
     scrollEl.addEventListener("scroll", updateNavVisibility, { passive: true });
 
     if (typeof ResizeObserver !== "undefined") {
-      var ro = new ResizeObserver(updateNavVisibility);
+      // A narrower panel must not push the open tab's chip out of the strip.
+      var ro = new ResizeObserver(function () {
+        updateNavVisibility();
+        YTSP.revealTabChip(dom.tabBtns[state.activeTab]);
+      });
       ro.observe(scrollEl);
       ro.observe(tabBar);
     }
@@ -140,18 +178,27 @@
     updateNavVisibility();
   };
 
+  // applyTabVisibility runs on every layout pass.  Writing a value an element
+  // already has still counts as a DOM change (and YouTube's elements react to
+  // their attributes being set), so every write below is skipped when it would
+  // change nothing.
+  function setDisplay(element, value) {
+    if (element.style.display !== value) element.style.display = value;
+  }
+
   function showPanel(element) {
-    element.style.display = "flex";
-    element.style.flexDirection = "column";
-    element.setAttribute("data-ytsp-visible", "");
-    element.removeAttribute("hidden");
-    element.style.visibility = "visible";
-    element.setAttribute("visibility", "ENGAGEMENT_PANEL_VISIBILITY_EXPANDED");
+    var expanded = "ENGAGEMENT_PANEL_VISIBILITY_EXPANDED";
+    setDisplay(element, "flex");
+    if (element.style.flexDirection !== "column") element.style.flexDirection = "column";
+    if (element.getAttribute("data-ytsp-visible") === null) element.setAttribute("data-ytsp-visible", "");
+    if (element.getAttribute("hidden") !== null) element.removeAttribute("hidden");
+    if (element.style.visibility !== "visible") element.style.visibility = "visible";
+    if (element.getAttribute("visibility") !== expanded) element.setAttribute("visibility", expanded);
   }
 
   function hidePanel(element) {
-    element.style.display = "none";
-    element.removeAttribute("data-ytsp-visible");
+    setDisplay(element, "none");
+    if (element.getAttribute("data-ytsp-visible") !== null) element.removeAttribute("data-ytsp-visible");
   }
 
   function resetPanel(element) {
@@ -177,7 +224,14 @@
 
     var activeButton = dom.tabBtns[tab];
     if (activeButton) {
-      activeButton.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+      if (typeof YTSP.revealTabChip !== "function" ||
+          !YTSP.revealTabChip(activeButton)) {
+        // Never centre the row on a chip that is already in view, and never
+        // scroll the page around it either.
+        if (typeof activeButton.scrollIntoView === "function") {
+          activeButton.scrollIntoView({ inline: "nearest", block: "nearest" });
+        }
+      }
     }
 
     var config = tabConfig[tab];
@@ -187,9 +241,10 @@
 
     if (tab === "description") setTimeout(YTSP.autoExpandDescription, 250);
 
-    if (!options.skipMemory && typeof YTSP.rememberCurrentLayout === "function") {
-      YTSP.rememberCurrentLayout();
-    }
+    // Where an edit lands is not decided here: channel-profiles.js watches the
+    // layout and stores it against the channel when the user has asked for that
+    // (rememberPerChannel), otherwise the edit is session-only until it is
+    // saved.  The removed ytspMemory store used to be written from this spot.
   };
 
   YTSP.applyTabVisibility = function () {
@@ -197,21 +252,25 @@
     var config = tabConfig[tab];
     if (!config) return;
 
+    if (tab === "description" && typeof YTSP.ensureDescriptionTags === "function") {
+      YTSP.ensureDescriptionTags();
+    }
+
     var below = document.querySelector("#below.ytd-watch-flexy");
     if (below) {
       var belowChildren = Array.from(below.children);
       if (config.zone === "below") {
         if (tab === "description") {
           belowChildren.forEach(function (child) {
-            child.style.display = (child.querySelector("ytd-watch-metadata") || child.id === "alerts") ? "" : "none";
+            setDisplay(child, (child.querySelector("ytd-watch-metadata") || child.id === "alerts") ? "" : "none");
           });
         } else {
           belowChildren.forEach(function (child) {
-            child.style.display = child.querySelector("#comments") ? "" : "none";
+            setDisplay(child, child.querySelector("#comments") ? "" : "none");
           });
         }
       } else {
-        belowChildren.forEach(function (child) { child.style.display = ""; });
+        belowChildren.forEach(function (child) { setDisplay(child, ""); });
       }
     }
 
@@ -225,10 +284,10 @@
     if (config.zone === "secondary") {
       panelChildren.forEach(hidePanel);
       secondaryChildren.forEach(function (child) {
-        child.style.display = (config.match && config.match(child)) ? "" : "none";
+        setDisplay(child, (config.match && config.match(child)) ? "" : "none");
       });
     } else if (config.zone === "panel") {
-      secondaryChildren.forEach(function (child) { child.style.display = "none"; });
+      secondaryChildren.forEach(function (child) { setDisplay(child, "none"); });
 
       // YouTube keeps multiple shells that match the same detector (empty + real).
       // Showing all of them stacks N full-height panels — empty "loading" on top,
@@ -269,11 +328,13 @@
       }
     } else if (config.zone === "below") {
       panelChildren.forEach(hidePanel);
-      secondaryChildren.forEach(function (child) { child.style.display = ""; });
+      secondaryChildren.forEach(function (child) { setDisplay(child, ""); });
     } else {
-      secondaryChildren.forEach(function (child) { child.style.display = ""; });
+      secondaryChildren.forEach(function (child) { setDisplay(child, ""); });
       panelChildren.forEach(resetPanel);
     }
+
+    if (typeof YTSP.updateEmptyState === "function") YTSP.updateEmptyState();
   };
 
   YTSP.setupNativeButtonInterceptors = function () {
@@ -322,27 +383,33 @@
     });
   };
 
+  /**
+   * Open the description.  Only ever searches the description's own element:
+   * #below also holds the comments, whose "Read more" buttons match the same
+   * selectors, and those must never be clicked for the user.
+   */
   YTSP.autoExpandDescription = function () {
-    var below = document.querySelector("#below.ytd-watch-flexy, #below");
-    if (!below) return;
+    // Runs from timers, so the user may have moved on already.
+    if (state.activeTab !== "description") return;
+    var metadata = document.querySelector("#below ytd-watch-metadata") ||
+      document.querySelector("ytd-watch-metadata");
+    if (!metadata) return;
 
     var selectors = [
       "#description-inner #expand",
       "ytd-text-inline-expander #expand",
       "ytd-expander #expand",
       "tp-yt-paper-button#more",
-      "#description ytd-expander #expand",
-      "ytd-video-secondary-info-renderer #expand",
       "ytd-expand-button-renderer button",
       "ytd-text-inline-expander tp-yt-paper-button[class*='more']",
     ];
 
     for (var i = 0; i < selectors.length; i++) {
-      var button = below.querySelector(selectors[i]);
+      var button = metadata.querySelector(selectors[i]);
       if (button && button.offsetParent !== null) { button.click(); return; }
     }
 
-    var allButtons = below.querySelectorAll("button, tp-yt-paper-button");
+    var allButtons = metadata.querySelectorAll("button, tp-yt-paper-button");
     for (var j = 0; j < allButtons.length; j++) {
       var text = (allButtons[j].textContent || "").trim().toLowerCase();
       var label = (allButtons[j].getAttribute("aria-label") || "").toLowerCase();

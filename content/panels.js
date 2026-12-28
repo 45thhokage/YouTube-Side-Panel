@@ -154,6 +154,9 @@
            type.includes("transcript");
   };
 
+  /** One transcript line, in the old panel and in the one that replaced it. */
+  var SEGMENTS = "ytd-transcript-segment-renderer, transcript-segment-view-model";
+
   /** True only when YouTube has actually fetched segment rows (not an empty shell). */
   YTSP.transcriptPanelHasContent = function (element) {
     var roots = [];
@@ -175,11 +178,7 @@
     }
     for (var i = 0; i < roots.length; i++) {
       var root = roots[i];
-      if (root.querySelector(
-        "ytd-transcript-segment-renderer, ytd-transcript-segment-list-renderer ytd-transcript-segment-renderer"
-      )) {
-        return true;
-      }
+      if (root.querySelector(SEGMENTS)) return true;
       var texts = root.querySelectorAll(
         "ytd-transcript-segment-list-renderer, ytd-transcript-body-renderer, #segments-container"
       );
@@ -202,7 +201,9 @@
    * YouTube often keeps several engagement-panel shells that all match
    * isTranscriptPanel (empty placeholder + searchable + loaded). Showing every
    * match stacks full-height panels and looks like infinite empty loading.
-   * Prefer the panel that actually has segments, then structure, then id hints.
+   * Prefer the panel that actually has segments, then the current panel (the
+   * old one is still in the page, but its request fails and it spins forever),
+   * then structure, then id hints.
    */
   YTSP.pickBestTranscriptPanel = function (matches) {
     if (!matches || !matches.length) return null;
@@ -211,6 +212,9 @@
     var i;
     for (i = 0; i < matches.length; i++) {
       if (YTSP.transcriptPanelHasContent(matches[i])) return matches[i];
+    }
+    for (i = 0; i < matches.length; i++) {
+      if (readPanelId(matches[i]).indexOf("modern_transcript") !== -1) return matches[i];
     }
     for (i = 0; i < matches.length; i++) {
       if (YTSP.transcriptPanelHasStructure(matches[i])) return matches[i];

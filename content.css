@@ -5,6 +5,32 @@
    stay in sync with the JS constants (HEADER_HEIGHT, TAB_BAR_HEIGHT).
    ============================================================== */
 
+/* ── Colours ─────────────────────────────────────────────────
+   YouTube's own theme variables, with a fallback for each theme.  Everything
+   the extension draws on the page reads these, so when YouTube renames its
+   variables (it has, once) this is the only place that follows. */
+:root {
+  --ytsp-bg: var(--yt-sys-color-baseline--base-background, #fff);
+  --ytsp-text: var(--yt-sys-color-baseline--text-primary, #0f0f0f);
+  --ytsp-text-2: var(--yt-sys-color-baseline--text-secondary, #606060);
+  --ytsp-link: var(--yt-sys-color-baseline--call-to-action, #065fd4);
+  --ytsp-line: var(--yt-sys-color-baseline--outline, rgba(0, 0, 0, 0.1));
+  --ytsp-chip: var(--yt-sys-color-baseline--additive-background, rgba(0, 0, 0, 0.05));
+  --ytsp-thumb: rgba(0, 0, 0, 0.22);
+  --ytsp-thumb-hover: rgba(0, 0, 0, 0.38);
+}
+
+html[dark] {
+  --ytsp-bg: var(--yt-sys-color-baseline--base-background, #0f0f0f);
+  --ytsp-text: var(--yt-sys-color-baseline--text-primary, #f1f1f1);
+  --ytsp-text-2: var(--yt-sys-color-baseline--text-secondary, #aaa);
+  --ytsp-link: var(--yt-sys-color-baseline--call-to-action, #3ea6ff);
+  --ytsp-line: var(--yt-sys-color-baseline--outline, rgba(255, 255, 255, 0.2));
+  --ytsp-chip: var(--yt-sys-color-baseline--additive-background, rgba(255, 255, 255, 0.1));
+  --ytsp-thumb: rgba(255, 255, 255, 0.15);
+  --ytsp-thumb-hover: rgba(255, 255, 255, 0.3);
+}
+
 #ytsp-app {
   display: none;
   position: fixed;
@@ -13,7 +39,10 @@
   width: 0;
   height: 0;
   pointer-events: none;
-  z-index: 99999;
+  /* Keep the controls above our layout (z-index 50–100), but below
+     YouTube's masthead and native popups (z-index 2000+). Child controls
+     stay within this stacking context regardless of their own z-index. */
+  z-index: 1000;
 }
 
 body[ytsp-active] #ytsp-app {
@@ -28,6 +57,57 @@ body:not([ytsp-active]) #ytsp-resize-bar {
   display: none !important;
 }
 
+/* Extension-owned tags must also stay hidden in YouTube's native layout. */
+body:not([ytsp-active]) #ytsp-tags {
+  display: none !important;
+}
+
+#ytsp-tags {
+  display: grid;
+  grid-template-columns: minmax(48px, 18%) minmax(0, 1fr);
+  gap: 12px;
+  margin-top: 24px;
+  color: var(--ytsp-text);
+  font: 14px/1.5 "Roboto", Arial, sans-serif;
+  overflow-wrap: anywhere;
+}
+
+#ytsp-tags .ytsp-tags-label,
+#ytsp-tags .ytsp-tags-status {
+  color: var(--ytsp-text-2);
+}
+
+#ytsp-tags .ytsp-tags-status {
+  margin: 0;
+}
+
+#ytsp-tags button {
+  display: inline;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--ytsp-link);
+  font: inherit;
+  text-align: start;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+#ytsp-tags button:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+#ytsp-tags button:focus-visible {
+  outline: 2px solid var(--ytsp-link);
+  outline-offset: 2px;
+}
+
+#ytsp-tags [hidden] {
+  display: none !important;
+}
+
 /* ── Tab bar ────────────────────────────────────────────────── */
 #ytsp-tab-bar {
   position: fixed;
@@ -38,8 +118,8 @@ body:not([ytsp-active]) #ytsp-resize-bar {
   padding: 0;
   z-index: 99999;
   pointer-events: auto;
-  background: var(--yt-spec-general-background-a, #0f0f0f);
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--ytsp-bg);
+  border-bottom: 1px solid var(--ytsp-line);
   box-sizing: border-box;
   overflow: hidden;
 }
@@ -85,7 +165,7 @@ body:not([ytsp-active]) #ytsp-resize-bar {
   font-size: 20px;
   font-weight: 400;
   line-height: 1;
-  color: var(--yt-spec-text-primary, #fff);
+  color: var(--ytsp-text);
   transition: opacity 0.18s ease, color 0.15s ease, background 0.15s ease;
   outline: none;
   flex-shrink: 0;
@@ -95,7 +175,7 @@ body:not([ytsp-active]) #ytsp-resize-bar {
   left: 0;
   background: linear-gradient(
     to right,
-    var(--yt-spec-general-background-a, #0f0f0f) 55%,
+    var(--ytsp-bg) 55%,
     transparent
   );
   padding-right: 4px;
@@ -105,7 +185,7 @@ body:not([ytsp-active]) #ytsp-resize-bar {
   right: 0;
   background: linear-gradient(
     to left,
-    var(--yt-spec-general-background-a, #0f0f0f) 55%,
+    var(--ytsp-bg) 55%,
     transparent
   );
   padding-left: 4px;
@@ -145,7 +225,7 @@ body:not([ytsp-active]) #ytsp-resize-bar {
   cursor: pointer;
   border-radius: 18px;
   background: transparent;
-  color: var(--yt-spec-text-secondary, #aaa);
+  color: var(--ytsp-text-2);
   transition: background 0.15s, color 0.15s;
   white-space: nowrap;
   flex-shrink: 0;
@@ -155,14 +235,37 @@ body:not([ytsp-active]) #ytsp-resize-bar {
 }
 
 #ytsp-tab-scroll button:hover {
-  background: rgba(255, 255, 255, 0.08);
-  color: var(--yt-spec-text-primary, #fff);
+  background: var(--ytsp-chip);
+  color: var(--ytsp-text);
 }
 
 #ytsp-tab-scroll button.active {
   background: #ff2d7a;
   color: #fff;
   font-weight: 600;
+}
+
+/* ── Empty state (content/empty-state.js) ───────────────────── */
+#ytsp-empty {
+  position: fixed;
+  top: calc(var(--ytsp-header-height, 56px) + var(--ytsp-tab-bar-height, 38px));
+  box-sizing: border-box;
+  padding: 72px 28px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  text-align: center;
+  font: 13px/1.5 "Roboto", Arial, sans-serif;
+  color: var(--ytsp-text-2);
+  pointer-events: none;
+}
+
+#ytsp-empty[hidden] { display: none; }
+
+#ytsp-empty strong {
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--ytsp-text);
 }
 
 /* ── Resize bar ─────────────────────────────────────────────── */
@@ -183,7 +286,7 @@ body:not([ytsp-active]) #ytsp-resize-bar {
 #ytsp-resize-bar > div {
   width: 2px;
   margin: 0 auto;
-  background: rgba(255, 255, 255, 0.12);
+  background: var(--ytsp-line);
   border-radius: 1px;
   transition: background 0.2s, width 0.2s;
   align-self: stretch;
@@ -233,13 +336,13 @@ body[ytsp-active] #secondary-inner::-webkit-scrollbar {
 
 body[ytsp-active] #below::-webkit-scrollbar-thumb,
 body[ytsp-active] #secondary-inner::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.15);
+  background: var(--ytsp-thumb);
   border-radius: 3px;
 }
 
 body[ytsp-active] #below::-webkit-scrollbar-thumb:hover,
 body[ytsp-active] #secondary-inner::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.3);
+  background: var(--ytsp-thumb-hover);
 }
 
 body[ytsp-active] #below::-webkit-scrollbar-track,
@@ -266,7 +369,7 @@ body[ytsp-active] #secondary-inner > [id^="plasmo-yck-root-"]::-webkit-scrollbar
 }
 
 body[ytsp-active] #secondary-inner > [id^="plasmo-yck-root-"]::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.15);
+  background: var(--ytsp-thumb);
   border-radius: 3px;
 }
 
@@ -276,10 +379,10 @@ body[ytsp-active] #panels::-webkit-scrollbar {
 }
 
 body[ytsp-active] #panels::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.15);
+  background: var(--ytsp-thumb);
   border-radius: 3px;
 }
 
 body[ytsp-active] #panels::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.3);
+  background: var(--ytsp-thumb-hover);
 }
