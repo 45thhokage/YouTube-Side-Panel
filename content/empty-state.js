@@ -16,7 +16,7 @@
   /** YouTube fills panels in late; do not call one empty before it had a chance. */
   var GRACE_MS = 1400;
   /** The transcript is fetched on demand, after a click made for the user. */
-  var TRANSCRIPT_GRACE_MS = 6000;
+  var TRANSCRIPT_GRACE_MS = 9000;
 
   var NOTES = {
     chapters: ["No chapters", "This video isn't split into chapters."],

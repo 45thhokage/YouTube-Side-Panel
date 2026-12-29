@@ -54,7 +54,8 @@
   // moves them from here (see the header); it never replaces them.
   //
   // `agc` is the loudness leveler: where the preset holds the stream, in LUFS,
-  // and how far it may correct. `eq` is the preset's own tone; a preset with no
+  // and how far it may correct; it is off in every preset until the user turns
+  // it on. `eq` is the preset's own tone; a preset with no
   // bands ships with the equalizer off. `defaultBoost` is the only thing a
   // preset may set on the Boost slider.
   var PRESETS = {
@@ -63,7 +64,7 @@
       comp: true,
       lev: { on: true, thr: -28, knee: 24, ratio: 4, att: 0.025, rel: 0.4 },
       lim: { thr: -10, knee: 0, ratio: 20, att: 0.003, rel: 0.1 },
-      agc: { on: true, target: -18, maxDb: 12 },
+      agc: { on: false, target: -18, maxDb: 12 },
       eq: null,
     },
     max: {
@@ -71,7 +72,7 @@
       comp: true,
       lev: { on: true, thr: -40, knee: 12, ratio: 8, att: 0.01, rel: 0.25 },
       lim: { thr: -14, knee: 0, ratio: 20, att: 0.003, rel: 0.08 },
-      agc: { on: true, target: -16, maxDb: 15 },
+      agc: { on: false, target: -16, maxDb: 15 },
       eq: null,
     },
     audiobang: {
@@ -96,7 +97,7 @@
       comp: true,
       lev: { on: true, thr: -35, knee: 24, ratio: 6, att: 0.02, rel: 0.4 },
       lim: { thr: -12, knee: 0, ratio: 20, att: 0.003, rel: 0.1 },
-      agc: { on: true, target: -20, maxDb: 12 },
+      agc: { on: false, target: -20, maxDb: 12 },
       eq: { on: true, bands: [-8, -5, -2, 0, 1, 2, 0, -3, -4] },
     },
     voice: {
@@ -104,7 +105,7 @@
       comp: true,
       lev: { on: true, thr: -30, knee: 20, ratio: 3, att: 0.015, rel: 0.3 },
       lim: { thr: -8, knee: 0, ratio: 20, att: 0.003, rel: 0.08 },
-      agc: { on: true, target: -16, maxDb: 12 },
+      agc: { on: false, target: -16, maxDb: 12 },
       eq: { on: true, bands: [-6, -2, -3, -1, 1, 3, 2, -2, -3] },
     },
     music: {
@@ -132,7 +133,7 @@
       comp: true,
       lev: { on: true, thr: -30, knee: 20, ratio: 3, att: 0.015, rel: 0.3 },
       lim: { thr: -8, knee: 0, ratio: 20, att: 0.003, rel: 0.08 },
-      agc: { on: true, target: -16, maxDb: 12 },
+      agc: { on: false, target: -16, maxDb: 12 },
       eq: { on: true, bands: [-6, -3, -1.5, 0, 0, 2, 3, 1.5, 1] },
     },
     bass: {
@@ -148,7 +149,7 @@
       comp: true,
       lev: { on: true, thr: -35, knee: 24, ratio: 6, att: 0.02, rel: 0.4 },
       lim: { thr: -12, knee: 0, ratio: 20, att: 0.003, rel: 0.1 },
-      agc: { on: true, target: -20, maxDb: 14 },
+      agc: { on: false, target: -20, maxDb: 14 },
       eq: { on: true, bands: [-4, -2.5, -1.5, -0.5, 0, 1.5, 2.5, 2, 1] },
     },
   };
@@ -233,7 +234,7 @@
     tipLim: "Ceiling for sudden spikes - the lower it sits, the stronger the clamp",
     tipReset: "Back to the selected preset's own values",
     tipLoudness:
-      "Holds a quiet video and a loud one at the same loudness, the way a broadcast leveler does - on by default for the presets that aim for a steady level",
+      "Holds a quiet video and a loud one at the same loudness, the way a broadcast leveler does - off until you turn it on",
     tipLoudnessTarget:
       "The loudness the leveler aims for - -14 is a punchy mix, -20 is late-night listening",
     tipPreset_leveler: "Evens out loudness differences for a steady level - the best default for most streams",
@@ -697,7 +698,7 @@
     return { on: on, bands: bands };
   }
 
-  // The loudness leveler: the preset decides, the menu can override.
+  // The loudness leveler: off by default; the preset supplies the target.
   function currentAgc(eff) {
     eff = eff || I();
     var def = resolvePreset(eff.preset).agc || {};
@@ -849,8 +850,17 @@
       ".tp_audio_row.tight{margin:3px 0}" +
       ".tp_audio_lab{width:70px;flex:0 0 auto;font-size:11px;color:#cfd6df;display:flex;align-items:center;gap:6px}" +
       ".tp_audio_lab.sm{width:88px;font-size:10px;color:#9aa4b2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block}" +
-      ".tp_audio_row input[type=range]{flex:1;min-width:0;accent-color:" + ACC + ";cursor:pointer;height:14px;margin:0}" +
-      ".tp_audio_row input[type=range]:disabled{cursor:default;opacity:.45}" +
+      // Same language as the equalizer: a slim rail, here with a pill for a thumb. The
+      // pink part runs up to the thumb; paintRanges() sets where it ends.
+      "#tp_audio_menu .tp_audio_row input[type=range]{-webkit-appearance:none!important;appearance:none!important;flex:1;min-width:0;height:18px;margin:0;padding:0;border:0;background:transparent!important;cursor:pointer}" +
+      "#tp_audio_menu .tp_audio_row input[type=range]::-webkit-slider-runnable-track{-webkit-appearance:none;box-sizing:border-box;width:100%;height:4px;border:0;border-radius:2px;background:linear-gradient(to right," + ACC + " var(--tp-fill,50%),rgba(255,255,255,.28) var(--tp-fill,50%));box-shadow:none}" +
+      "#tp_audio_menu .tp_audio_row input[type=range]::-webkit-slider-thumb{-webkit-appearance:none!important;appearance:none!important;margin-top:-3px;box-sizing:border-box;width:16px;height:10px;border:1px solid rgba(255,255,255,.65);border-radius:5px;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.45)}" +
+      "#tp_audio_menu .tp_audio_row input[type=range]:hover:not(:disabled)::-webkit-slider-thumb{border-color:#fff;background:" + ACC_HI + "}" +
+      "#tp_audio_menu .tp_audio_row input[type=range]::-moz-range-track{box-sizing:border-box;width:100%;height:4px;border:0;border-radius:2px;background:linear-gradient(to right," + ACC + " var(--tp-fill,50%),rgba(255,255,255,.28) var(--tp-fill,50%))}" +
+      "#tp_audio_menu .tp_audio_row input[type=range]::-moz-range-thumb{box-sizing:border-box;width:16px;height:10px;border:1px solid rgba(255,255,255,.65);border-radius:5px;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.45)}" +
+      "#tp_audio_menu .tp_audio_row input[type=range]:hover:not(:disabled)::-moz-range-thumb{border-color:#fff;background:" + ACC_HI + "}" +
+      "#tp_audio_menu .tp_audio_row input[type=range]:focus-visible{outline:2px solid rgba(255,45,122,.65);outline-offset:2px;border-radius:4px}" +
+      "#tp_audio_menu .tp_audio_row input[type=range]:disabled{cursor:default;opacity:.45}" +
       ".tp_audio_val{width:52px;flex:0 0 auto;text-align:right;font-size:11px;color:#e8eaed;font-variant-numeric:tabular-nums}" +
       ".tp_audio_val.sm{width:46px;font-size:10px;color:#9aa4b2}" +
       ".tp_audio_row.disabled{opacity:.45}" +
@@ -899,19 +909,24 @@
       ".tp_audio_eqrow{display:grid;grid-template-columns:repeat(9,minmax(0,1fr));align-items:stretch;gap:2px;margin:9px 0 3px}" +
       ".tp_audio_eqrow.bypassed{opacity:.76}" +
       ".tp_audio_band{box-sizing:border-box;display:flex;flex-direction:column;align-items:stretch;min-width:0;padding:0;border:0;background:transparent}" +
-      ".tp_audio_bandval{box-sizing:border-box;display:flex;align-items:center;justify-content:center;flex:0 0 24px;width:100%;height:24px;margin:0 0 4px;color:#e8eaed;font-size:13px;font-weight:500;line-height:24px;font-variant-numeric:tabular-nums;white-space:nowrap;transition:color .12s}" +
+      ".tp_audio_bandval{box-sizing:border-box;display:flex;align-items:center;justify-content:center;flex:0 0 24px;width:100%;height:24px;margin:0 0 6px;color:#e8eaed;font-size:13px;font-weight:500;line-height:24px;font-variant-numeric:tabular-nums;white-space:nowrap;transition:color .12s}" +
       ".tp_audio_band:hover .tp_audio_bandval,.tp_audio_band:focus-within .tp_audio_bandval{color:#fff}" +
       ".tp_audio_bandtrack{position:relative;box-sizing:border-box;flex:0 0 84px;width:100%;height:84px;margin:0 auto}" +
+      // The rail and its 0 dB tick belong to the track box, not to the range
+      // input: whatever length the browser gives the input, the line can never
+      // run through the value above it or the frequency below it.
+      ".tp_audio_bandtrack::before{content:'';position:absolute;left:50%;top:3px;bottom:3px;width:4px;margin-left:-2px;border-radius:2px;background:rgba(255,255,255,.28);pointer-events:none}" +
+      ".tp_audio_bandtrack::after{content:'';position:absolute;left:50%;top:50%;width:12px;height:1px;margin-left:-6px;background:rgba(255,255,255,.62);pointer-events:none}" +
       // width is pinned with !important: if the UA default wins instead, the rail
       // comes out ~130px long, overflows the 84px track box and lands straight on
       // the frequency captions (and the thumb at -12 covers them outright).
-      "#tp_audio_menu .tp_audio_bandfader{-webkit-appearance:none!important;appearance:none!important;box-sizing:border-box;position:absolute;left:50%;top:50%;display:block;width:84px!important;height:18px!important;min-width:84px;min-height:18px;margin:0;padding:0;border:0;outline-offset:2px;background:transparent!important;cursor:pointer;touch-action:none;opacity:1!important;transform:translate(-50%,-50%) rotate(-90deg);transform-origin:center center}" +
-      "#tp_audio_menu .tp_audio_bandfader::-webkit-slider-runnable-track{-webkit-appearance:none;box-sizing:border-box;width:100%;height:4px;border:0;border-radius:2px;background:linear-gradient(rgba(255,255,255,.28),rgba(255,255,255,.28)) center/100% 4px no-repeat,linear-gradient(rgba(255,255,255,.62),rgba(255,255,255,.62)) center/1px 14px no-repeat;box-shadow:none}" +
+      "#tp_audio_menu .tp_audio_bandfader{-webkit-appearance:none!important;appearance:none!important;box-sizing:border-box;position:absolute;left:50%;top:50%;display:block;z-index:1;width:84px!important;height:18px!important;min-width:84px!important;max-width:84px!important;min-height:18px!important;margin:0;padding:0;border:0;outline-offset:2px;background:transparent!important;cursor:pointer;touch-action:none;opacity:1!important;transform:translate(-50%,-50%) rotate(-90deg);transform-origin:center center}" +
+      "#tp_audio_menu .tp_audio_bandfader::-webkit-slider-runnable-track{-webkit-appearance:none;box-sizing:border-box;width:100%;height:4px;border:0;border-radius:2px;background:transparent;box-shadow:none}" +
       "#tp_audio_menu .tp_audio_bandfader::-webkit-slider-thumb{-webkit-appearance:none!important;appearance:none!important;box-sizing:border-box;width:12px;height:12px;margin-top:-4px;border:1px solid rgba(255,255,255,.65);border-radius:50%;background:#e8eaed;box-shadow:0 1px 2px rgba(0,0,0,.45)}" +
       "#tp_audio_menu .tp_audio_bandfader:hover::-webkit-slider-thumb{border-color:#fff;background:" + ACC_HI + "}" +
       "#tp_audio_menu .tp_audio_bandfader:focus-visible{outline:2px solid rgba(255,45,122,.65);outline-offset:2px;border-radius:4px}" +
       "#tp_audio_menu .tp_audio_bandfader:disabled{cursor:default}" +
-      "#tp_audio_menu .tp_audio_bandfader::-moz-range-track{box-sizing:border-box;width:100%;height:4px;border:0;border-radius:2px;background:linear-gradient(rgba(255,255,255,.28),rgba(255,255,255,.28)) center/100% 4px no-repeat,linear-gradient(rgba(255,255,255,.62),rgba(255,255,255,.62)) center/1px 14px no-repeat}" +
+      "#tp_audio_menu .tp_audio_bandfader::-moz-range-track{box-sizing:border-box;width:100%;height:4px;border:0;border-radius:2px;background:transparent}" +
       "#tp_audio_menu .tp_audio_bandfader::-moz-range-thumb{box-sizing:border-box;width:12px;height:12px;border:1px solid rgba(255,255,255,.65);border-radius:50%;background:#e8eaed;box-shadow:0 1px 2px rgba(0,0,0,.45)}" +
       "#tp_audio_menu .tp_audio_bandfader:hover::-moz-range-thumb{border-color:#fff;background:" + ACC_HI + "}" +
       // The fader rail ends flush with the track box, so the label needs more
@@ -1172,6 +1187,23 @@
     return { row: row, range: range, val: val };
   }
 
+  /** Ends a slider's pink fill at the middle of its 16px thumb. */
+  function paintRange(range) {
+    var min = Number(range.min);
+    var part = (Number(range.value) - min) / (Number(range.max) - min || 1);
+    range.style.setProperty(
+      "--tp-fill",
+      "calc(8px + (100% - 16px) * " + part.toFixed(4) + ")"
+    );
+  }
+
+  /** Setting .value from code fires no event, so every refresh repaints. */
+  function paintRanges() {
+    if (!menu) return;
+    var ranges = menu.querySelectorAll(".tp_audio_row input[type=range]");
+    for (var i = 0; i < ranges.length; i++) paintRange(ranges[i]);
+  }
+
   function miniBtn(text, cls) {
     var b = el("button", "tp_audio_minibtn" + (cls ? " " + cls : ""), text);
     b.type = "button";
@@ -1313,10 +1345,9 @@
     menu.appendChild(monoSec);
 
     // 6. Presets — a stage you can fold away, holding the chips plus a confirm
-    // row for deleting one of your own. It starts folded: the selected preset
-    // is already readable on the head of the Compressor below, and the menu
-    // stays short until the list is wanted.
-    var pres = expander(t("presets"), "tipPresets", null, null, null, null, false);
+    // row for deleting one of your own. It starts open, being what
+    // most people come for; the Compressor and Equalizer below start folded.
+    var pres = expander(t("presets"), "tipPresets", null, null, null, null, true);
     var presSec = pres.section;
     refs.pres = pres;
     refs.chips = el("div", "tp_audio_chips");
@@ -1375,7 +1406,8 @@
       },
       function () {
         refreshComp();
-      }
+      },
+      false
     );
     refs.comp = comp;
     var strRow = sliderRow(t("strength"), "tipStrength", 0, 100, 1, null);
@@ -1493,7 +1525,8 @@
       },
       function () {
         refreshEq();
-      }
+      },
+      false
     );
     refs.eq = eq;
     eq.section.classList.add("tp_audio_eqexpander");
@@ -1553,6 +1586,8 @@
     menu.appendChild(el("div", "tp_audio_note", t("note")));
     menu.appendChild(saveSec);
 
+    // Capture phase: a slider's own handler may stop the event.
+    menu.addEventListener("input", paintRanges, true);
     menu.addEventListener("mouseenter", function () {
       clearTimeout(leaveT);
       clearTimeout(hoverT);
@@ -1784,6 +1819,7 @@
     refs.loudTargetRow.classList.toggle("disabled", !agc.on);
     refs.loudTarget.value = String(agc.target);
     refs.loudTargetVal.textContent = agc.target.toFixed(1) + " LUFS";
+    paintRanges();
   }
 
   function refreshEq() {
@@ -1835,6 +1871,7 @@
     refreshScope();
     refreshComp();
     refreshEq();
+    paintRanges();
   }
 
   // ── Menu open/close, placement, nudge ──────────────────────────

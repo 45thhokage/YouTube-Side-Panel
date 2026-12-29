@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "YouTube Side Panel",
-  "version": "1.12.0",
+  "version": "1.12.1",
   "description": "Adds a draggable side panel to YouTube watch pages with video tags beneath the description and tabs for description, comments, YCS (Comment Search), chapters, and more. Works across SPA navigations.",
   "permissions": ["storage"],
   "web_accessible_resources": [

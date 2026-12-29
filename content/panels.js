@@ -46,15 +46,29 @@
            document.querySelector("ytd-engagement-panel-section-list-renderer#panels");
   };
 
+  /** One transcript line, in the old panel and in the one that replaced it. */
+  var SEGMENTS = "ytd-transcript-segment-renderer, transcript-segment-view-model";
+  var CHAPTER_LIST = "ytd-macro-markers-list-renderer";
+
+  /**
+   * YouTube fills one "In this video" panel with either the chapters or the
+   * transcript, and it keeps the chapters id (or none) both ways.  What it holds
+   * right now is what it is.
+   */
+  function showsTranscriptLines(element) {
+    return !!element.querySelector(SEGMENTS) && !element.querySelector(CHAPTER_LIST);
+  }
+
   YTSP.isChapterPanel = function (element) {
     if (!element) return false;
+    if (showsTranscriptLines(element)) return false;
     var text = readPanelId(element);
     var type = (element.getAttribute("panel-type") || "").toLowerCase();
     return text.includes("chapter") ||
            text.includes("macro-markers") ||
            text.includes("key moments") ||
            type.includes("chapter") ||
-           !!element.querySelector("ytd-macro-markers-list-renderer");
+           !!element.querySelector(CHAPTER_LIST);
   };
 
   YTSP.isAskPanel = function (element) {
@@ -140,8 +154,46 @@
     if (chapterButton) chapterButton.click();
   };
 
+  // Going to another video, YouTube leaves the previous transcript in the page.
+  // Those lines are remembered here so they are never taken for the new ones.
+  // Keyed by the first line's element and what the lines said: YouTube may
+  // refill the same elements, and two videos may open with the same words.
+  var leftoverLines = new WeakMap();
+  // The previous video's button lingers the same way, and pressing it asks for
+  // the wrong transcript: give YouTube this long to put the new page up.
+  var NEW_VIDEO_HOLD_MS = 1500;
+  var buttonReadyAt = 0;
+
+  function linesText(root) {
+    var lines = root.querySelectorAll(SEGMENTS);
+    var text = "";
+    for (var i = 0; i < lines.length && i < 8; i++) text += "|" + (lines[i].textContent || "");
+    return text;
+  }
+
+  /** True when the element holds transcript lines that belong to this video. */
+  function hasCurrentLines(element) {
+    var first = element.querySelector(SEGMENTS);
+    if (!first) return false;
+    return !leftoverLines.has(first) || leftoverLines.get(first) !== linesText(element);
+  }
+
+  /** Called when the video changes, before the new transcript is asked for. */
+  YTSP.markTranscriptLeftover = function () {
+    buttonReadyAt = Date.now() + NEW_VIDEO_HOLD_MS;
+    var container = YTSP.getPanelsContainer();
+    if (!container) return;
+    Array.from(container.children).forEach(function (child) {
+      var first = child.querySelector(SEGMENTS);
+      if (first) leftoverLines.set(first, linesText(child));
+    });
+  };
+
   YTSP.isTranscriptPanel = function (element) {
     if (!element) return false;
+    // The lines often land in a panel without a transcript id, next to an empty
+    // one that has it.  The lines themselves settle it.
+    if (showsTranscriptLines(element) && hasCurrentLines(element)) return true;
     if (element.querySelector(
       "ytd-transcript-renderer, ytd-transcript-search-panel-renderer, ytd-transcript-body-renderer, ytd-transcript-segment-list-renderer"
     )) {
@@ -153,9 +205,6 @@
            text.includes("searchable-transcript") ||
            type.includes("transcript");
   };
-
-  /** One transcript line, in the old panel and in the one that replaced it. */
-  var SEGMENTS = "ytd-transcript-segment-renderer, transcript-segment-view-model";
 
   /** True only when YouTube has actually fetched segment rows (not an empty shell). */
   YTSP.transcriptPanelHasContent = function (element) {
@@ -178,7 +227,8 @@
     }
     for (var i = 0; i < roots.length; i++) {
       var root = roots[i];
-      if (root.querySelector(SEGMENTS)) return true;
+      if (hasCurrentLines(root)) return true;
+      if (root.querySelector(SEGMENTS)) continue;
       var texts = root.querySelectorAll(
         "ytd-transcript-segment-list-renderer, ytd-transcript-body-renderer, #segments-container"
       );
@@ -230,23 +280,32 @@
 
   function isShowTranscriptLabel(text, ariaLabel) {
     text = (text || "").trim().toLowerCase();
-    ariaLabel = (ariaLabel || "").toLowerCase();
+    ariaLabel = (ariaLabel || "").trim().toLowerCase();
     if (text.includes("hide transcript") || ariaLabel.includes("hide transcript")) return false;
     if (text.includes("download") || ariaLabel.includes("download")) return false;
     return text.includes("show transcript") ||
            text === "transcript" ||
            ariaLabel.includes("show transcript") ||
-           (ariaLabel.includes("transcript") && !ariaLabel.includes("hide"));
+           // Exact: "Close transcript" and "Transcript settings" are buttons too.
+           ariaLabel === "transcript";
   }
 
   YTSP.findTranscriptButton = function () {
     var allButtons = document.querySelectorAll("button, tp-yt-paper-button");
+    var fallback = null;
     for (var j = 0; j < allButtons.length; j++) {
       var text = allButtons[j].textContent || "";
       var ariaLabel = allButtons[j].getAttribute("aria-label") || "";
-      if (isShowTranscriptLabel(text, ariaLabel)) return allButtons[j];
+      if (!isShowTranscriptLabel(text, ariaLabel)) continue;
+      // Our own tab is called "transcript" too.  Clicking it does nothing, yet
+      // counted as having asked YouTube, so the real button was never pressed.
+      if (allButtons[j].closest("#ytsp-app")) continue;
+      // "Show transcript" is the real thing; a bare "Transcript" is a tab
+      // inside another panel and only stands in for it.
+      if ((text + " " + ariaLabel).toLowerCase().includes("show transcript")) return allButtons[j];
+      if (!fallback) fallback = allButtons[j];
     }
-    return null;
+    return fallback;
   };
 
   YTSP.isTranscriptButtonClick = function (target) {
@@ -269,13 +328,17 @@
   // as success made retries bail out without ever clicking, leaving a spinner.
   //
   // Rules:
-  //  1. Click the native button at most once per open (user or programmatic).
+  //  1. Click the native button once per open (user or programmatic), and again
+  //     only when nothing has loaded by the time that click has settled: early
+  //     in a page load YouTube shows the button before it answers to it.
   //  2. Never re-click just because the shell looks expanded.
   //  3. Expand description once, keep #below parked until the button is found
   //     or we time out (expand is async; a single 350ms shot is too brittle).
   var transcriptActivateLock = false;
   var transcriptActivateTimer = null;
   var transcriptNativeClickIssued = false;
+  var MAX_TRANSCRIPT_RETRIES = 2;
+  var transcriptRetries = 0;
   var transcriptPark = null;
   var transcriptButtonObserver = null;
 
@@ -393,6 +456,11 @@
     transcriptActivateTimer = setTimeout(function () {
       transcriptActivateLock = false;
       transcriptActivateTimer = null;
+      if (!stillOnTranscriptTab() || YTSP.transcriptPanelHasContent()) return;
+      if (transcriptRetries >= MAX_TRANSCRIPT_RETRIES) return;
+      transcriptRetries += 1;
+      transcriptNativeClickIssued = false;
+      startNativeTranscriptActivation();
     }, holdMs || 2500);
   }
 
@@ -406,6 +474,7 @@
   /** @return {boolean} true if the native button was found and clicked */
   function tryClickShowTranscriptNow() {
     if (transcriptNativeClickIssued) return true;
+    if (Date.now() < buttonReadyAt) return false;
     var button = YTSP.findTranscriptButton();
     if (!button) return false;
     clickShowTranscriptButton(button);
@@ -428,7 +497,7 @@
     if (tryClickShowTranscriptNow()) return;
 
     var attempts = 0;
-    var maxAttempts = 12;
+    var maxAttempts = 24;
     var intervalMs = 250;
     var observeRoot = (transcriptPark && transcriptPark.below) || document.body;
 
@@ -513,6 +582,7 @@
   YTSP.resetTranscriptActivation = function () {
     transcriptActivateLock = false;
     transcriptNativeClickIssued = false;
+    transcriptRetries = 0;
     YTSP._transcriptUserOpened = false;
     clearTranscriptTimer();
     disconnectTranscriptButtonObserver();

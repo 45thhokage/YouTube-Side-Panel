@@ -166,8 +166,14 @@
 
     if (typeof ResizeObserver !== "undefined") {
       // A narrower panel must not push the open tab's chip out of the strip.
+      // Only a real change of width counts: an edge arrow coming or going changes
+      // the strip's padding, which lands here too, and revealing the chip then
+      // undid every scroll the moment it began.
+      var knownWidth = tabBar.offsetWidth;
       var ro = new ResizeObserver(function () {
         updateNavVisibility();
+        if (tabBar.offsetWidth === knownWidth) return;
+        knownWidth = tabBar.offsetWidth;
         YTSP.revealTabChip(dom.tabBtns[state.activeTab]);
       });
       ro.observe(scrollEl);

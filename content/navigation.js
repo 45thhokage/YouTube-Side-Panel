@@ -117,6 +117,7 @@
     // New video needs a fresh native "Show transcript" click if on that tab.
     if (videoChanged && typeof YTSP.resetTranscriptActivation === "function") {
       YTSP.resetTranscriptActivation();
+      if (typeof YTSP.markTranscriptLeftover === "function") YTSP.markTranscriptLeftover();
     }
 
     if (activateTimer !== null) {
