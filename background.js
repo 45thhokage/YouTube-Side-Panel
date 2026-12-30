@@ -1,11 +1,13 @@
-/* Background service worker — Manifest V3 */
+/* Background service worker — Manifest V3.
+ * Firefox runs this as an event page instead: importScripts does not exist
+ * there, and its manifest (scripts/build-firefox.js) lists the same files. */
 
 // The shared schema/normalisation, so the migrations below cannot drift from
 // the pages that read the same keys.  Guarded so a missing module cannot take
 // the whole worker down.
 try { importScripts("shared/feature-prefs.js"); } catch (_) {}
 try { importScripts("shared/prefs-lib.js"); } catch (_) {}
-importScripts("shared/video-tags.js");
+if (typeof importScripts === "function") importScripts("shared/video-tags.js");
 
 var STORAGE_MODE_KEY = "ytspStorageMode";
 var PREFS_KEY = "ytspPrefs";

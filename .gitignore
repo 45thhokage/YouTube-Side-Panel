@@ -1,1 +1,4 @@
 /.rodney
+/dist/
+/.wrangler/
+*.zip
