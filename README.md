@@ -4,6 +4,10 @@
 
 **A SPA-aware dual-pane sidebar for YouTube · watch and read at the same time**
 
+### 🎉 Now on the Chrome Web Store
+
+[![Install from the Chrome Web Store](https://img.shields.io/badge/Install_from_the-Chrome_Web_Store-4285F4?style=for-the-badge&logo=googlechrome&logoColor=white)](https://chromewebstore.google.com/detail/youtube-side-panel/nilnlgencaecpemipeinbnbjedhiihdn)
+
 [![Chrome MV3](https://img.shields.io/badge/Chrome-MV3-4285F4?style=for-the-badge&logo=googlechrome&logoColor=white)](https://developer.chrome.com/docs/extensions/mv3/)
 [![Firefox 142+](https://img.shields.io/badge/Firefox-142%2B-FF7139?style=for-the-badge&logo=firefoxbrowser&logoColor=white)](#firefox)
 [![YouTube](https://img.shields.io/badge/YouTube-watch%20pages-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://www.youtube.com/)
@@ -147,7 +151,14 @@ Drag to reorder and toggle to show or hide any tab, from the **popup** or the **
 
 ## 🚀 Quick start
 
-### Easiest — packed extension
+### Easiest — Chrome Web Store
+
+Open **[YouTube Side Panel on the Chrome Web Store](https://chromewebstore.google.com/detail/youtube-side-panel/nilnlgencaecpemipeinbnbjedhiihdn)** and click **Add to Chrome**. Updates install automatically.
+
+> [!TIP]
+> Already using a copy from GitHub? Export a backup in its settings page, remove it, install from the store, then import the backup. Don't keep both copies turned on.
+
+### Manual install — zip from Releases
 
 1. Download the **packed extension** from [Releases](../../releases) (or the zip attached to the latest release).
 2. Open Chrome → `chrome://extensions`.
@@ -155,7 +166,7 @@ Drag to reorder and toggle to show or hide any tab, from the **popup** or the **
 4. Extract the zip and use **Load unpacked** on the folder, **or** drag the zip onto the page.
 5. Open any YouTube **watch** page — the side panel should appear.
 
-No Git, no build step, no terminal required.
+No Git, no build step, no terminal required. Manual installs don't update themselves.
 
 > [!TIP]
 > **Load unpacked** is the better choice if you plan to update: replace the files in the same folder, press reload, and your settings stay. Dropping a new zip installs a separate copy with fresh settings — export a backup first.
